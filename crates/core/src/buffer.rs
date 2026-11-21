@@ -1,27 +1,96 @@
-//! A text buffer backed by a rope. O(log n) edits, cheap access to lines.
+//! A text buffer backed by a rope. O(log n) edits, cheap access to lines,
+//! reversible edits with coalescing undo/redo.
 
 use ropey::Rope;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// One reversible edit: at char offset `start`, `removed` text was replaced
+/// by `inserted` text. Undo and redo are both pure inverses of this.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Edit {
+    pub start: usize,
+    pub removed: String,
+    pub inserted: String,
+}
+
+impl Edit {
+    fn end(&self) -> usize {
+        self.start + self.inserted.chars().count()
+    }
+
+    fn inverse(&self) -> Edit {
+        Edit {
+            start: self.start,
+            removed: self.inserted.clone(),
+            inserted: self.removed.clone(),
+        }
+    }
+
+    fn mergeable_with(&self, removed: &str, inserted: &str, start: usize) -> bool {
+        // Coalesce runs of plain typing (no newline involved).
+        if self.removed.is_empty() && removed.is_empty() {
+            if inserted.contains('\n') || self.inserted.contains('\n') {
+                return false;
+            }
+            if self.end() != start {
+                return false;
+            }
+            // Split undo groups on word boundaries: typing a space after a
+            // word starts a new group, and vice versa.
+            let prev_tail = self.inserted.chars().next_back();
+            let new_head = inserted.chars().next();
+            let wordy = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+            return wordy(prev_tail) == wordy(new_head);
+        }
+        // Coalesce runs of pure deletion (backspace or delete key).
+        if self.inserted.is_empty() && inserted.is_empty() {
+            let removed_len = removed.chars().count();
+            // delete-key continues after previous removal; backspace before it.
+            return start == self.start || start + removed_len == self.start;
+        }
+        false
+    }
+}
 
 pub struct Buffer {
     rope: Rope,
+    path: Option<PathBuf>,
+    undo: Vec<Edit>,
+    redo: Vec<Edit>,
+    dirty: bool,
 }
 
 impl Buffer {
     pub fn from_text(text: &str) -> Self {
         Self {
             rope: Rope::from_str(text),
+            path: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            dirty: false,
         }
     }
 
     pub fn open(path: &Path) -> std::io::Result<Self> {
+        let rope = Rope::from_reader(std::fs::File::open(path)?)?;
         Ok(Self {
-            rope: Rope::from_reader(std::fs::File::open(path)?)?,
+            rope,
+            path: Some(path.to_path_buf()),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            dirty: false,
         })
     }
 
+    // ---- reading -----------------------------------------------------------
+
+    pub fn len_chars(&self) -> usize {
+        self.rope.len_chars()
+    }
+
     /// Number of renderable lines. A trailing newline produces an empty
-    /// final line in the rope; we don't render it.
+    /// final line in the rope; we don't count it. An empty buffer is 0;
+    /// the editor renders that as one empty line.
     pub fn line_count(&self) -> usize {
         let lc = self.rope.len_lines();
         if lc > 0 && self.rope.line(lc - 1).len_chars() == 0 {
@@ -39,23 +108,350 @@ impl Buffer {
         }
         s
     }
+
+    /// Length of line `i` in chars, excluding the newline.
+    pub fn line_len(&self, i: usize) -> usize {
+        let lc = self.rope.len_lines();
+        if lc == 0 {
+            return 0;
+        }
+        let i = i.min(lc - 1);
+        let l = self.rope.line(i).len_chars();
+        if l == 0 {
+            0
+        } else {
+            l - newline_suffix_len(&self.rope.line(i).to_string())
+        }
+    }
+
+    pub fn line_start_char(&self, i: usize) -> usize {
+        self.rope.line_to_char(i.min(self.rope.len_lines() - 1))
+    }
+
+    /// Char offset of the end of line `i` (exclusive of the newline).
+    pub fn line_end_char(&self, i: usize) -> usize {
+        self.line_start_char(i) + self.line_len(i)
+    }
+
+    /// (line, col-in-chars) for a char offset. Clamp out-of-range offsets.
+    /// A caret sitting on a trailing newline reports the last content line.
+    pub fn line_col(&self, char_idx: usize) -> (usize, usize) {
+        let len = self.len_chars();
+        let idx = char_idx.min(len);
+        let mut line = self.rope.char_to_line(idx);
+        let mut col = idx - self.rope.line_to_char(line);
+        if col == 0 && idx > 0 && idx == len && self.rope.char(idx - 1) == '\n' {
+            line -= 1;
+            col = self.line_len(line);
+        }
+        (line, col)
+    }
+
+    /// Char offset of (line, col). `col` may point one past the last char
+    /// (the caret before the newline). Lines are renderable lines: clicking
+    /// past the end of the file lands at the end of the last content line.
+    pub fn char_of(&self, line: usize, col: usize) -> usize {
+        let count = self.line_count();
+        if count == 0 {
+            return 0;
+        }
+        if line > count - 1 {
+            return self.line_end_char(count - 1);
+        }
+        self.line_start_char(line) + col.min(self.line_len(line))
+    }
+
+    pub fn char_at(&self, idx: usize) -> Option<char> {
+        self.rope.get_char(idx)
+    }
+
+    /// Text in char range [a, b), clamped.
+    pub fn slice(&self, a: usize, b: usize) -> String {
+        let a = a.min(self.len_chars());
+        let b = b.min(self.len_chars()).max(a);
+        self.rope.slice(a..b).to_string()
+    }
+
+    pub fn text(&self) -> String {
+        self.rope.to_string()
+    }
+
+    // ---- editing -----------------------------------------------------------
+
+    /// Replace char range [start, end) with `inserted`. Records one
+    /// (possibly coalesced) undo step; clears the redo stack.
+    pub fn edit(&mut self, start: usize, end: usize, inserted: &str) {
+        let len = self.len_chars();
+        let start = start.min(len);
+        let end = end.min(len).max(start);
+
+        let removed = self.slice(start, end);
+        let can_merge = self
+            .undo
+            .last()
+            .is_some_and(|e| e.mergeable_with(&removed, inserted, start));
+
+        self.rope.remove(start..end);
+        self.rope.insert(start, inserted);
+
+        if can_merge {
+            let last = self.undo.last_mut().unwrap();
+            if last.removed.is_empty() {
+                // typing run: append to the inserted text
+                last.inserted.push_str(inserted);
+            } else {
+                // deletion run: extend the removed text
+                if start < last.start {
+                    last.removed.insert_str(0, &removed);
+                    last.start = start;
+                } else {
+                    last.removed.push_str(&removed);
+                }
+            }
+        } else {
+            self.undo.push(Edit {
+                start,
+                removed,
+                inserted: inserted.to_string(),
+            });
+        }
+        self.redo.clear();
+        self.dirty = true;
+    }
+
+    /// Undo one edit group. Returns true if something was undone.
+    pub fn undo(&mut self) -> bool {
+        let Some(e) = self.undo.pop() else {
+            return false;
+        };
+        let inv = e.clone();
+        self.redo.push(inv);
+        self.apply_edit(&e.inverse());
+        true
+    }
+
+    /// Redo one edit group. Returns true if something was redone.
+    pub fn redo(&mut self) -> bool {
+        let Some(e) = self.redo.pop() else {
+            return false;
+        };
+        let inv = e.clone();
+        self.undo.push(inv);
+        self.apply_edit(&e);
+        true
+    }
+
+    /// Apply an edit *directly*, without touching the undo stacks.
+    /// Returns the end offset of the inserted text.
+    fn apply_edit(&mut self, e: &Edit) {
+        let end = e.start + e.removed.chars().count();
+        self.rope.remove(e.start..end.min(self.len_chars()));
+        self.rope.insert(e.start, &e.inserted);
+    }
+
+    // ---- state -------------------------------------------------------------
+
+    pub fn dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub fn set_clean(&mut self) {
+        self.dirty = false;
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    pub fn set_path(&mut self, path: Option<PathBuf>) {
+        self.path = path;
+    }
+}
+
+fn newline_suffix_len(line: &str) -> usize {
+    if line.ends_with("\r\n") {
+        2
+    } else if line.ends_with('\n') {
+        1
+    } else {
+        0
+    }
+}
+
+// ---- cursor-friendly word/line movement primitives ---------------------------
+
+pub fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Char offset of the start of the word before `i`.
+pub fn word_prev(b: &Buffer, i: usize) -> usize {
+    let mut i = i.min(b.len_chars());
+    // skip non-word chars immediately before the caret
+    while i > 0 && !b.char_at(i - 1).is_some_and(is_word_char) {
+        i -= 1;
+    }
+    // consume the word
+    while i > 0 && b.char_at(i - 1).is_some_and(is_word_char) {
+        i -= 1;
+    }
+    i
+}
+
+/// Char offset of the end of the word after `i`.
+pub fn word_next(b: &Buffer, i: usize) -> usize {
+    let len = b.len_chars();
+    let mut i = i.min(len);
+    while i < len && !b.char_at(i).is_some_and(is_word_char) {
+        i += 1;
+    }
+    while i < len && b.char_at(i).is_some_and(is_word_char) {
+        i += 1;
+    }
+    i
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn buf(s: &str) -> Buffer {
+        Buffer::from_text(s)
+    }
+
     #[test]
     fn line_counts_ignore_trailing_newline() {
-        assert_eq!(Buffer::from_text("a\nb\nc\n").line_count(), 3);
-        assert_eq!(Buffer::from_text("a\nb\nc").line_count(), 3);
-        assert_eq!(Buffer::from_text("").line_count(), 0);
+        assert_eq!(buf("a\nb\nc\n").line_count(), 3);
+        assert_eq!(buf("a\nb\nc").line_count(), 3);
+        assert_eq!(buf("").line_count(), 0);
     }
 
     #[test]
     fn lines_strip_newlines() {
-        let b = Buffer::from_text("alpha\r\nbeta\n");
+        let b = buf("alpha\r\nbeta\n");
         assert_eq!(b.line(0), "alpha");
         assert_eq!(b.line(1), "beta");
+        assert_eq!(b.line_len(0), 5);
+        assert_eq!(b.line_len(1), 4);
+    }
+
+    #[test]
+    fn line_col_roundtrip() {
+        let b = buf("hello\nworld\n");
+        assert_eq!(b.line_col(0), (0, 0));
+        assert_eq!(b.line_col(5), (0, 5)); // caret before \n
+        assert_eq!(b.line_col(6), (1, 0));
+        assert_eq!(b.line_col(11), (1, 5));
+        assert_eq!(b.char_of(1, 3), 9);
+        assert_eq!(b.char_of(0, 99), 5); // clamped to line end
+        assert_eq!(b.char_of(99, 0), 11); // clamped to last line
+    }
+
+    #[test]
+    fn edit_and_undo() {
+        let mut b = buf("hello world");
+        b.edit(5, 5, ",");
+        assert_eq!(b.text(), "hello, world");
+        assert!(b.dirty());
+
+        assert!(b.undo());
+        assert_eq!(b.text(), "hello world");
+        assert!(b.redo());
+        assert_eq!(b.text(), "hello, world");
+        assert!(b.undo()); // can keep bouncing between undo and redo
+        assert_eq!(b.text(), "hello world");
+    }
+
+    #[test]
+    fn delete_range_and_undo() {
+        let mut b = buf("hello world");
+        b.edit(5, 11, "");
+        assert_eq!(b.text(), "hello");
+        b.undo();
+        assert_eq!(b.text(), "hello world");
+    }
+
+    #[test]
+    fn typing_run_coalesces() {
+        let mut b = buf("");
+        for c in ['a', 'b', 'c'] {
+            let at = b.len_chars();
+            b.edit(at, at, &c.to_string());
+        }
+        b.edit(b.len_chars(), b.len_chars(), " "); // word boundary -> new group
+        let at = b.len_chars();
+        b.edit(at, at, "d");
+        // 3 groups: "abc", " ", "d"
+        b.undo();
+        assert_eq!(b.text(), "abc ");
+        b.undo();
+        assert_eq!(b.text(), "abc");
+        b.undo();
+        assert_eq!(b.text(), "");
+        assert!(!b.undo());
+    }
+
+    #[test]
+    fn newline_starts_new_group() {
+        let mut b = buf("");
+        for c in ['a', 'b'] {
+            let at = b.len_chars();
+            b.edit(at, at, &c.to_string());
+        }
+        b.edit(b.len_chars(), b.len_chars(), "\n");
+        let at = b.len_chars();
+        b.edit(at, at, "c");
+        b.undo(); // undoes "c" only
+        assert_eq!(b.text(), "ab\n");
+        b.undo(); // undoes "\n"
+        assert_eq!(b.text(), "ab");
+    }
+
+    #[test]
+    fn backspace_run_coalesces() {
+        let mut b = buf("abc");
+        for _ in 0..3 {
+            b.edit(b.len_chars() - 1, b.len_chars(), "");
+        }
+        assert_eq!(b.text(), "");
+        b.undo();
+        assert_eq!(b.text(), "abc"); // whole run comes back at once
+    }
+
+    #[test]
+    fn replace_edit_roundtrips() {
+        let mut b = buf("hello world");
+        b.edit(0, 5, "goodbye");
+        assert_eq!(b.text(), "goodbye world");
+        b.undo();
+        assert_eq!(b.text(), "hello world");
+    }
+
+    #[test]
+    fn redo_cleared_by_new_edit() {
+        let mut b = buf("abc");
+        b.edit(3, 3, "d");
+        b.undo();
+        b.edit(3, 3, "e");
+        assert!(!b.redo());
+        assert_eq!(b.text(), "abce");
+    }
+
+    #[test]
+    fn word_movement() {
+        let b = buf("foo bar_baz  qux");
+        assert_eq!(word_next(&b, 0), 3);
+        assert_eq!(word_next(&b, 3), 11);
+        assert_eq!(word_prev(&b, 16), 13);
+        assert_eq!(word_prev(&b, 4), 0);
+    }
+
+    #[test]
+    fn clamped_edits_never_panic() {
+        let mut b = buf("abc");
+        b.edit(99, 999, "x"); // clamps to append
+        assert_eq!(b.text(), "abcx");
+        b.edit(2, 1, "y"); // inverted range: inserts at 2
+        assert_eq!(b.text(), "abycx");
     }
 }
