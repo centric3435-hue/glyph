@@ -1,0 +1,7 @@
+[package]
+name = "hush-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ropey = "1.6.1"

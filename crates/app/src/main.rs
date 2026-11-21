@@ -1,0 +1,23 @@
+mod app;
+mod theme;
+
+use app::Hush;
+use std::path::PathBuf;
+
+fn main() -> eframe::Result<()> {
+    let path = std::env::args().nth(1).map(PathBuf::from);
+
+    let native_options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_inner_size([1100.0, 750.0])
+            .with_min_inner_size([480.0, 320.0])
+            .with_title("hush"),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "hush",
+        native_options,
+        Box::new(|cc| Ok(Box::new(Hush::new(cc, path)))),
+    )
+}

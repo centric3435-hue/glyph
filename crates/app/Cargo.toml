@@ -1,0 +1,9 @@
+[package]
+name = "hush-app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+eframe = "0.37.0"
+hush-core = { path = "../core" }
+rfd = "0.18.0"
