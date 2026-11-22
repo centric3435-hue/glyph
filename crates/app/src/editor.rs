@@ -812,10 +812,25 @@ fn paint_text(
             rect.top() + row as f32 * m.row_height - state.scroll_y,
         );
         painter.galley(pos, galley, theme.fg);
+    }
 
-        // gutter line number
+    // Gutter: pinned during horizontal scroll — the code slides underneath
+    // a background mask while the numbers stay put.
+    let gutter_right = t_left - GUTTER_GAP;
+    painter.rect_filled(
+        Rect::from_min_max(
+            Pos2::new(rect.left(), rect.top()),
+            Pos2::new(gutter_right, rect.bottom()),
+        ),
+        0.0,
+        theme.bg,
+    );
+    for row in first..=last {
         painter.text(
-            Pos2::new(rect.left() + LEFT_PAD - state.scroll_x, pos.y),
+            Pos2::new(
+                gutter_right,
+                rect.top() + row as f32 * m.row_height - state.scroll_y,
+            ),
             Align2::RIGHT_TOP,
             &(row + 1).to_string(),
             m.font_id.clone(),

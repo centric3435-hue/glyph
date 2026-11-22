@@ -473,4 +473,45 @@ mod tests {
         b.edit(2, 1, "y"); // inverted range: inserts at 2
         assert_eq!(b.text(), "abycx");
     }
+
+    #[test]
+    fn crlf_files_roundtrip_byte_identical() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("crlf.py");
+        std::fs::write(&path, "def a():\r\n    return 1\r\n").unwrap();
+        let mut buffer = Buffer::open(&path).unwrap();
+        assert_eq!(buffer.line(0), "def a():");
+        buffer.edit(buffer.len_chars(), buffer.len_chars(), "\r\n# tail");
+        crate::fs::save_atomic(&path, &buffer.text()).unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            "def a():\r\n    return 1\r\n\r\n# tail".as_bytes(),
+            "CRLF line endings survive open → edit → save"
+        );
+    }
+
+    #[test]
+    fn utf8_bom_survives_open_edit_save() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("bom.py");
+        let original = "\u{FEFF}x = 1\n";
+        std::fs::write(&path, original).unwrap();
+        let mut buffer = Buffer::open(&path).unwrap();
+        let at = buffer.len_chars();
+        buffer.edit(at, at, "y = 2\n");
+        crate::fs::save_atomic(&path, &buffer.text()).unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            "\u{FEFF}x = 1\ny = 2\n".as_bytes(),
+            "BOM must never be eaten or duplicated"
+        );
+    }
+
+    #[test]
+    fn invalid_utf8_is_a_clean_error_not_a_panic() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("binary.bin");
+        std::fs::write(&path, [0xFF, 0xFE, 0x00, 0x81]).unwrap();
+        assert!(Buffer::open(&path).is_err());
+    }
 }

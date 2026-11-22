@@ -920,3 +920,25 @@ fn session_restore_reopens_workspace_silently() {
     assert!(!h2.state().switcher_open(), "restore must not pop overlays");
     save_png(&mut h2, "ws_restore");
 }
+
+// ---- M7: hardening ------------------------------------------------------------
+
+#[test]
+fn giant_single_line_opens_and_jumps_to_end() {
+    let dir = std::env::temp_dir().join("hush-autotest");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("giant_line.py");
+    std::fs::write(&path, format!("{}\nsecond\n", "x".repeat(200_000))).unwrap();
+
+    let mut h = harness_for_path(path);
+    assert_eq!(h.state().line_count(), 2);
+
+    key(&h, eframe::egui::Key::End, false, false);
+    frames(&mut h, 3);
+    assert_eq!(
+        h.state().line_col(),
+        (0, 200_000),
+        "End reaches the far column"
+    );
+    save_png(&mut h, "giant_line");
+}
