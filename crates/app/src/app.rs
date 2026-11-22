@@ -351,7 +351,7 @@ impl Hush {
                     ui.label(muted(format!("{} lines", self.buffer.line_count())));
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(muted("hush 0.2.0".to_string()));
+                        ui.label(muted("hush 0.3.0".to_string()));
                     });
                 });
             });
