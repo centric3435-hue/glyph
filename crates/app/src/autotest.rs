@@ -324,7 +324,7 @@ fn typing_in_string_stays_green() {
     let sample = sample_py();
     let mut h = harness_with(&sample, "string");
 
-    // Line 11 is: `    return f"hello {name}"` â€” click inside the f-string.
+    // Line 11 is: `    return f"hello {name}"` ÔÇö click inside the f-string.
     let line11 = sample.lines().nth(11).unwrap();
     let col = line11.find("hello").unwrap() + 2;
     click(&mut h, 11, col);
@@ -355,7 +355,7 @@ fn extending_number_stays_purple() {
     let sample = sample_py();
     let mut h = harness_with(&sample, "number");
 
-    // Line 7: "RATIO = 0.75" â€” click between the 7 and the 5 (col 11), type 7.
+    // Line 7: "RATIO = 0.75" ÔÇö click between the 7 and the 5 (col 11), type 7.
     click(&mut h, 7, 11);
     assert_eq!(h.state().line_col(), (7, 11));
 
@@ -565,7 +565,7 @@ fn find_overlay_finds_and_cycles_matches() {
         "query input is not the editor"
     );
 
-    // "MAX" appears once (line 6, col 0). Typing alone must follow it â€”
+    // "MAX" appears once (line 6, col 0). Typing alone must follow it ÔÇö
     // no Enter needed.
     frames(&mut h, 2);
     {
@@ -732,8 +732,7 @@ fn theme_toggle_flips_and_persists() {
     assert_eq!(h.state().theme_name(), ThemeName::Everforest);
     save_png(&mut h, "theme_everforest");
 
-    // Persisted immediately; a fresh app instance loads the saved theme
-    // (Everforest at this point in the cycle).
+    // Persisted immediately; a fresh app instance loads the saved theme.
     let settings = std::fs::read_to_string(config.join("settings.json")).unwrap();
     assert!(
         settings.contains("\"everforest\""),
@@ -898,7 +897,7 @@ fn session_restore_reopens_file_and_caret() {
         h.state_mut().save_session_for_test();
     }
 
-    // Session 2: no CLI path â€” restore from the session file.
+    // Session 2: no CLI path ÔÇö restore from the session file.
     let mut h2 = Harness::builder()
         .with_size(eframe::egui::vec2(900.0, 600.0))
         .build_eframe(|cc| Glyph::new_with_config(cc, None, Some(config.clone())));
@@ -999,7 +998,7 @@ fn browser_overlay_opens_files_without_native_dialog() {
     );
     save_png(&mut h, "browser_open_file");
 
-    // Navigation: re-open, step into `sub` with â†’, open inner.py.
+    // Navigation: re-open, step into `sub` with ÔåÆ, open inner.py.
     key(&h, eframe::egui::Key::O, true, false);
     frames(&mut h, 2);
     for c in "sub".chars() {
@@ -1108,7 +1107,7 @@ fn reveal_in_file_pilot_reports_missing_exe_quietly() {
     h.state_mut().run_reveal_command();
     frames(&mut h, 2);
     // In tests File Pilot auto-detection is disabled and no override is set,
-    // so the command must degrade to a message â€” never a native dialog.
+    // so the command must degrade to a message ÔÇö never a native dialog.
     let _ = h.state().error_text();
     save_png(&mut h, "filepilot_reveal");
 }
