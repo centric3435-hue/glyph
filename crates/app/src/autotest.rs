@@ -1182,3 +1182,69 @@ fn browser_typed_path_navigates_in_file_mode() {
         "opened the file from the navigated listing"
     );
 }
+
+// ---- Browser listing hygiene -------------------------------------------------
+
+#[test]
+fn browser_hides_dot_entries_and_lists_only_folders_for_workspaces() {
+    let sample = sample_py();
+    let (mut h, _config) = harness_with_fresh_config(&sample, "browser_hygiene");
+
+    let root = tempfile::Builder::new()
+        .prefix("hushhyg")
+        .tempdir()
+        .unwrap();
+    std::fs::create_dir_all(root.path().join("visible_dir")).unwrap();
+    std::fs::create_dir_all(root.path().join(".hidden_dir")).unwrap();
+    std::fs::write(root.path().join("plain.txt"), "x").unwrap();
+    std::fs::write(root.path().join(".hidden.txt"), "x").unwrap();
+
+    // Workspace roots the browser at the project.
+    h.state_mut()
+        .start_workspace_for_test(root.path().to_path_buf());
+    settle(&mut h, 100);
+
+    // File mode (Ctrl+O): dot entries hidden, regular entries shown.
+    key(&h, eframe::egui::Key::O, true, false);
+    frames(&mut h, 2);
+    let names = h.state().browser_visible_names();
+    assert!(
+        names.iter().any(|n| n == "visible_dir"),
+        "dirs listed: {names:?}"
+    );
+    assert!(
+        names.iter().any(|n| n == "plain.txt"),
+        "files listed in file mode"
+    );
+    assert!(
+        !names.iter().any(|n| n.starts_with('.') && n != ".."),
+        "dot entries hidden by default: {names:?}"
+    );
+
+    // Typing a filter reveals hidden entries.
+    for c in "hidden".chars() {
+        h.event(eframe::egui::Event::Text(c.to_string()));
+        h.step();
+    }
+    let names = h.state().browser_visible_names();
+    assert!(
+        names.iter().any(|n| n == ".hidden_dir"),
+        "hidden entries appear when filtering: {names:?}"
+    );
+
+    // Workspace mode (Ctrl+Shift+O): only folders, no files.
+    key(&h, eframe::egui::Key::Escape, false, false);
+    frames(&mut h, 2);
+    key(&h, eframe::egui::Key::O, true, true);
+    frames(&mut h, 2);
+    let names = h.state().browser_visible_names();
+    assert!(
+        names.iter().any(|n| n == "visible_dir"),
+        "folders listed: {names:?}"
+    );
+    assert!(
+        !names.iter().any(|n| n == "plain.txt"),
+        "files hidden when picking a workspace: {names:?}"
+    );
+    save_png(&mut h, "browser_workspace_folders_only");
+}

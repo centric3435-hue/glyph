@@ -628,13 +628,29 @@ impl Glyph {
     /// The visible (filter-applied) browser rows, owned. When the filter
     /// itself names an existing directory (absolute path or `~`-anchored),
     /// a synthetic "go to" row is offered first.
+    ///
+    /// Presentation rules:
+    /// - Workspace mode lists only folders — files are unpickable noise there.
+    /// - Dot-entries (`.cargo`, `.gitignore`, …) stay hidden for an empty
+    ///   filter, and appear once you start typing, so configs stay reachable.
     fn browser_entries(&self) -> Vec<BrowseEntry> {
         let filter = self.browser.filter.to_lowercase();
+        let filtering = !filter.is_empty();
         let mut out: Vec<BrowseEntry> = self
             .browser
             .entries
             .iter()
-            .filter(|entry| filter.is_empty() || entry.name.to_lowercase().contains(&filter))
+            .filter(|entry| {
+                if self.browser.workspace_mode && !entry.is_dir {
+                    return false;
+                }
+                let is_parent = entry.name == "..";
+                let is_hidden = entry.name.starts_with('.') && !is_parent;
+                if is_hidden && !filtering {
+                    return false;
+                }
+                !filtering || entry.name.to_lowercase().contains(&filter)
+            })
             .cloned()
             .collect();
 
@@ -2008,6 +2024,13 @@ impl Glyph {
 
     pub(crate) fn browser_dir_display(&self) -> String {
         self.browser.dir.display().to_string()
+    }
+
+    pub(crate) fn browser_visible_names(&self) -> Vec<String> {
+        self.browser_entries()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect()
     }
 
     pub(crate) fn save_as_open(&self) -> bool {
