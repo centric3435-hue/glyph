@@ -12,6 +12,9 @@ pub struct IndexedFile {
     pub path: PathBuf,
     /// Workspace-relative, slash-normalized path shown in the switcher.
     pub display: String,
+    /// Precomputed lowercase of `display` — fuzzy scoring runs per
+    /// keystroke over every file; lowering on the fly allocated per file.
+    pub lower: Vec<char>,
 }
 
 #[derive(Clone, Debug)]
@@ -71,7 +74,12 @@ impl WorkspaceIndex {
                 continue;
             };
             let display = normalize_path(relative);
-            files.push(IndexedFile { path, display });
+            let lower: Vec<char> = display.chars().flat_map(char::to_lowercase).collect();
+            files.push(IndexedFile {
+                path,
+                display,
+                lower,
+            });
         }
         files.sort_by(|a, b| a.display.cmp(&b.display));
         Ok(Self { root, files })
@@ -100,9 +108,10 @@ impl WorkspaceIndex {
         }
 
         let q = query.trim();
+        let q_lower: String = q.chars().flat_map(char::to_lowercase).collect();
         let mut matches = Vec::new();
         for file in &self.files {
-            let fuzzy = match fuzzy_score(&file.display, q) {
+            let fuzzy = match fuzzy_score_lower(&file.lower, &q_lower) {
                 Some(score) => score,
                 None => continue,
             };
@@ -153,32 +162,49 @@ fn is_noisy_dir(entry: &DirEntry) -> bool {
     if !entry.file_type().is_some_and(|kind| kind.is_dir()) {
         return false;
     }
-    entry
-        .file_name()
-        .to_str()
-        .is_some_and(|name| matches!(name, ".git" | "node_modules" | "target" | ".venv" | "venv"))
+    entry.file_name().to_str().is_some_and(|name| {
+        matches!(
+            name,
+            ".git"
+                | "node_modules"
+                | "target"
+                | ".venv"
+                | "venv"
+                | "dist"
+                | "build"
+                | "out"
+                | ".next"
+                | "coverage"
+                | "__pycache__"
+        )
+    })
 }
 
 /// Subsequence fuzzy score. Rewards word starts and consecutive matches,
-/// penalizes gaps, and matches case-insensitively without allocating per
-/// candidate beyond small character buffers.
+/// penalizes gaps. Case-insensitive convenience wrapper for short strings
+/// (command labels); hot paths use `fuzzy_score_lower` with precomputed
+/// lowercase candidates.
 pub fn fuzzy_score(candidate: &str, query: &str) -> Option<i64> {
+    let candidate: Vec<char> = candidate.chars().flat_map(char::to_lowercase).collect();
+    fuzzy_score_lower(&candidate, query)
+}
+
+/// Score against an ALREADY-LOWERCASED candidate — no per-file allocation.
+pub fn fuzzy_score_lower(candidate_lower: &[char], query: &str) -> Option<i64> {
     let query: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
     if query.is_empty() {
         return Some(0);
     }
-    let candidate: Vec<char> = candidate.chars().collect();
     let mut score = 0i64;
     let mut search_from = 0usize;
     let mut previous = None;
     let mut first_match = None;
 
     for wanted in query {
-        let found = (search_from..candidate.len())
-            .find(|&index| candidate[index].to_lowercase().eq(wanted.to_lowercase()))?;
-
+        let found =
+            (search_from..candidate_lower.len()).find(|&index| candidate_lower[index] == wanted)?;
         let boundary = found == 0
-            || candidate
+            || candidate_lower
                 .get(found.wrapping_sub(1))
                 .is_some_and(|c| matches!(c, '/' | '\\' | '_' | '-' | '.' | ' '));
         score += 10;

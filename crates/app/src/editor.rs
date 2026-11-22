@@ -5,7 +5,7 @@ use eframe::egui::{self, Align2, Color32, Event, FontId, Key, Modifiers, Pos2, R
 use hush_core::buffer::{self, Buffer};
 use hush_core::cursor::Cursor;
 use hush_core::highlight::Span;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use crate::theme::Theme;
@@ -77,6 +77,9 @@ pub struct EditorState {
     /// Geometry of the last frame (tests aim clicks with this).
     #[cfg(test)]
     last_layout: Option<Layout>,
+    /// Recent input events, dumped to the debug log when the caret
+    /// misbehaves (see `hush_dbg_log`).
+    event_ring: VecDeque<String>,
 }
 
 impl Default for EditorState {
@@ -90,6 +93,7 @@ impl Default for EditorState {
             dragging: false,
             galleys: HashMap::new(),
             reveal_cursor: false,
+            event_ring: VecDeque::with_capacity(40),
             #[cfg(test)]
             last_layout: None,
         }
@@ -196,11 +200,41 @@ pub fn show(
     ui.ctx()
         .request_repaint_after(std::time::Duration::from_millis(300)); // heartbeat: async highlight results
     let mut edits = EditLog::new();
+    let prev_head = state.cursor.head;
+    let prev_scroll_y = state.scroll_y;
     let events: Vec<Event> = if interactive {
         ui.input(|i| i.events.clone())
     } else {
         Vec::new()
     };
+    for event in &events {
+        let desc = match event {
+            Event::Text(t) => format!("Text({t:?})"),
+            Event::Key {
+                key,
+                pressed,
+                modifiers,
+                ..
+            } => format!(
+                "Key {:?} {} ctrl={} shift={}",
+                key,
+                if *pressed { "down" } else { "up" },
+                modifiers.ctrl,
+                modifiers.shift
+            ),
+            Event::Paste(t) => format!("Paste({} chars)", t.chars().count()),
+            Event::PointerButton { pos, pressed, .. } => {
+                format!("Click({pos:?} {pressed})")
+            }
+            Event::MouseWheel { delta, .. } => format!("Wheel({delta:?})"),
+            Event::Ime(_) => "Ime".to_string(),
+            _ => format!("{event:?}"),
+        };
+        state.event_ring.push_back(desc);
+        if state.event_ring.len() > 30 {
+            state.event_ring.pop_front();
+        }
+    }
 
     for event in events {
         match event {
@@ -289,6 +323,25 @@ pub fn show(
     state.cursor.anchor = state.cursor.anchor.min(len);
     state.cursor.head = state.cursor.head.min(len);
 
+    // Caret anomaly watch: teleport-to-start reports the recent event ring
+    // to a log file (release builds have no console to print to).
+    if state.cursor.head == 0 && prev_head > 0 {
+        hush_dbg_log(&format!(
+            "caret jumped to 0 (was {prev_head}) edits={edits:?}\n  events: {:?}",
+            state.event_ring
+        ));
+    }
+    if (state.scroll_y - prev_scroll_y).abs() > 5.0 * m.row_height {
+        hush_dbg_log(&format!(
+            "scroll jumped {:.0} -> {:.0} (head {}, {:?})\n  events: {:?}",
+            prev_scroll_y,
+            state.scroll_y,
+            state.cursor.head,
+            buffer.line_col(state.cursor.head),
+            state.event_ring
+        ));
+    }
+
     reveal_cursor(state, buffer, &m, viewport);
 
     // Input above may have removed or added lines. Don't paint using the
@@ -350,6 +403,25 @@ pub fn show(
 
 pub struct Interaction {
     pub edits: EditLog,
+}
+
+/// Append-only debug log — catches caret anomalies in release builds where
+/// there is no console. Cheap: only written when something odd happens.
+fn hush_dbg_log(message: &str) {
+    use std::io::Write;
+    let path = std::env::temp_dir().join("hush-debug.log");
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    else {
+        return;
+    };
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let _ = writeln!(file, "[{ts}] {message}");
 }
 
 /// Call when a fresh set of highlight spans arrives.

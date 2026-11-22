@@ -1,3 +1,6 @@
+// Hide the console window in release builds; keep it for dev diagnostics.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod app;
 #[cfg(test)]
 mod autotest;
