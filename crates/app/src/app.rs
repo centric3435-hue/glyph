@@ -548,13 +548,44 @@ impl Hush {
     fn load_browser_entries(&mut self) {
         let mut dirs: Vec<BrowseEntry> = Vec::new();
         let mut files: Vec<BrowseEntry> = Vec::new();
-        if let Some(parent) = self.browser.dir.parent().map(|p| p.to_path_buf()) {
+
+        // Quick jump home — always available (except when already there).
+        if let Some(home) = dirs::home_dir() {
+            if home != self.browser.dir {
+                dirs.push(BrowseEntry {
+                    name: "~  (home)".into(),
+                    path: home,
+                    is_dir: true,
+                });
+            }
+        }
+
+        // At a drive root (no parent): list all existing drive letters so
+        // other drives are reachable.
+        let at_root = self
+            .browser
+            .dir
+            .parent()
+            .is_none_or(|p| p == self.browser.dir);
+        if at_root {
+            for letter in b'C'..=b'Z' {
+                let drive = PathBuf::from(format!("{}:\\", letter as char));
+                if drive.is_dir() {
+                    dirs.push(BrowseEntry {
+                        name: format!("{} (drive)", drive.display()),
+                        path: drive,
+                        is_dir: true,
+                    });
+                }
+            }
+        } else if let Some(parent) = self.browser.dir.parent().map(|p| p.to_path_buf()) {
             dirs.push(BrowseEntry {
                 name: "..".into(),
                 path: parent,
                 is_dir: true,
             });
         }
+
         if let Ok(read) = std::fs::read_dir(&self.browser.dir) {
             for entry in read.flatten() {
                 let path = entry.path();
@@ -572,20 +603,62 @@ impl Hush {
         }
         dirs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
         files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        // Keep home and ".." pinned above the sorted rest.
         self.browser.entries = dirs;
         self.browser.entries.append(&mut files);
         self.browser.selected = 0;
     }
 
-    /// The visible (filter-applied) browser rows, owned.
+    /// The visible (filter-applied) browser rows, owned. When the filter
+    /// itself names an existing directory (absolute path or `~`-anchored),
+    /// a synthetic "go to" row is offered first.
     fn browser_entries(&self) -> Vec<BrowseEntry> {
         let filter = self.browser.filter.to_lowercase();
-        self.browser
+        let mut out: Vec<BrowseEntry> = self
+            .browser
             .entries
             .iter()
             .filter(|entry| filter.is_empty() || entry.name.to_lowercase().contains(&filter))
             .cloned()
-            .collect()
+            .collect();
+
+        if let Some(target) = self.browser_path_target() {
+            out.insert(
+                0,
+                BrowseEntry {
+                    name: format!("go to  {}", target.display()),
+                    path: target,
+                    is_dir: true,
+                },
+            );
+        }
+        out
+    }
+
+    /// An existing directory spelled out in the filter (`C:\…`, `~\…`, `~`).
+    fn browser_path_target(&self) -> Option<PathBuf> {
+        let raw = self.browser.filter.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let home = dirs::home_dir()?;
+        let target = if raw == "~" {
+            home
+        } else if raw.starts_with("~\\") || raw.starts_with("~/") {
+            home.join(&raw[2..])
+        } else {
+            let as_path = PathBuf::from(raw);
+            if !as_path.is_absolute() {
+                return None;
+            }
+            as_path
+        };
+        let target = target.canonicalize().unwrap_or(target);
+        if target.is_dir() {
+            Some(target)
+        } else {
+            None
+        }
     }
 
     /// Browser navigation. Returns Some((path, as_workspace)) when a choice
@@ -1893,6 +1966,10 @@ impl Hush {
 
     pub(crate) fn browser_open(&self) -> bool {
         self.browser.open
+    }
+
+    pub(crate) fn browser_dir_display(&self) -> String {
+        self.browser.dir.display().to_string()
     }
 
     pub(crate) fn save_as_open(&self) -> bool {

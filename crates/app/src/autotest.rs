@@ -1099,3 +1099,74 @@ fn reveal_in_file_pilot_reports_missing_exe_quietly() {
     let _ = h.state().error_text();
     save_png(&mut h, "filepilot_reveal");
 }
+
+#[test]
+fn browser_accepts_typed_paths() {
+    let sample = sample_py();
+    let (mut h, _config) = harness_with_fresh_config(&sample, "browser_path");
+
+    let root = tempfile::Builder::new()
+        .prefix("hushpath")
+        .tempdir()
+        .unwrap();
+
+    // Workspace mode: type the full folder path, Enter sets it as workspace.
+    key(&h, eframe::egui::Key::O, true, true);
+    frames(&mut h, 2);
+    h.state_mut()
+        .set_browser_filter(&root.path().to_string_lossy());
+    frames(&mut h, 2);
+    key(&h, eframe::egui::Key::Enter, false, false);
+    frames(&mut h, 3);
+    assert!(
+        h.state().workspace_ready(),
+        "typed path became the workspace"
+    );
+    assert!(
+        h.state().switcher_open(),
+        "workspace pick opens the switcher"
+    );
+    save_png(&mut h, "browser_typed_path_ws");
+}
+
+#[test]
+fn browser_typed_path_navigates_in_file_mode() {
+    let sample = sample_py();
+    let (mut h, _config) = harness_with_fresh_config(&sample, "browser_nav");
+
+    let root = tempfile::Builder::new()
+        .prefix("hushnav")
+        .tempdir()
+        .unwrap();
+    std::fs::write(root.path().join("target.py"), "x = 1\n").unwrap();
+
+    key(&h, eframe::egui::Key::O, true, false);
+    frames(&mut h, 2);
+    h.state_mut()
+        .set_browser_filter(&root.path().to_string_lossy());
+    frames(&mut h, 2);
+    key(&h, eframe::egui::Key::Enter, false, false);
+    frames(&mut h, 2);
+    assert_eq!(
+        h.state().browser_dir_display(),
+        root.path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .to_string(),
+        "typed path navigated the browser"
+    );
+
+    // The listing now shows target.py; open it.
+    for c in "target".chars() {
+        h.event(eframe::egui::Event::Text(c.to_string()));
+        h.step();
+    }
+    key(&h, eframe::egui::Key::Enter, false, false);
+    frames(&mut h, 3);
+    assert_eq!(
+        h.state().current_path().unwrap(),
+        root.path().join("target.py").canonicalize().unwrap(),
+        "opened the file from the navigated listing"
+    );
+}
