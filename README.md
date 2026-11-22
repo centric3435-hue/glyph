@@ -45,3 +45,12 @@ cargo build --release
 New-Item -ItemType Directory -Force dist | Out-Null
 Copy-Item target\release\hush-app.exe dist\hush.exe
 ```
+
+## Install as a desktop app
+
+```
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1
+```
+
+Copies the exe to `%LOCALAPPDATA%\Programs\hush`, generates an icon, and puts
+shortcuts on the Desktop and in the Start Menu. Re-run after rebuilding.
