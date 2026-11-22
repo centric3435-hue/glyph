@@ -29,7 +29,7 @@ struct Settings {
     theme: String,
     font_size: f32,
     /// Path to File Pilot's exe, for the "Reveal in File Pilot" command.
-    /// Empty/None ÔåÆ auto-detect the standard install location.
+    /// Empty/None → auto-detect the standard install location.
     #[serde(default)]
     file_pilot: Option<String>,
 }
@@ -70,7 +70,7 @@ struct SearchState {
     ws_debounce: Option<Instant>,
     current: usize,
     focus: bool,
-    /// When this overlay was opened ÔÇö drives the soft fade/slide.
+    /// When this overlay was opened — drives the soft fade/slide.
     opened_at: Option<Instant>,
     /// The query whose first match the caret already jumped to. Typing a
     /// new character re-follows; cycling with Enter doesn't.
@@ -128,7 +128,7 @@ impl SearchState {
         self.focus = true;
     }
 
-    /// Eased 0ÔåÆ1 progress of the open animation (1.0 when fully shown).
+    /// Eased 0→1 progress of the open animation (1.0 when fully shown).
     fn anim_t(&self) -> f32 {
         let Some(t0) = self.opened_at else {
             return 1.0;
@@ -147,11 +147,11 @@ struct WsMatch {
     snippet: String,
 }
 
-/// Keyboard-driven file browser ÔÇö replaces the native file dialogs.
+/// Keyboard-driven file browser — replaces the native file dialogs.
 #[derive(Default)]
 struct BrowserState {
     open: bool,
-    /// true ÔåÆ Enter on a directory sets it as the workspace.
+    /// true → Enter on a directory sets it as the workspace.
     workspace_mode: bool,
     dir: PathBuf,
     entries: Vec<BrowseEntry>,
@@ -253,12 +253,12 @@ fn command_list() -> &'static [CommandDef] {
                 run: |glyph, _ctx| glyph.save(),
             },
             CommandDef {
-                label: "Open fileÔÇª",
+                label: "Open file…",
                 shortcut: "Ctrl+O",
                 run: |glyph, _ctx| glyph.open_browser(false),
             },
             CommandDef {
-                label: "Open workspaceÔÇª",
+                label: "Open workspace…",
                 shortcut: "Ctrl+Shift+O",
                 run: |glyph, _ctx| glyph.open_browser(true),
             },
@@ -365,12 +365,12 @@ pub struct Glyph {
     browser: BrowserState,
     save_as: SaveAsState,
     file_pilot: Option<String>,
-    /// Search results cached per query ÔÇö recomputing the fuzzy rank over the
+    /// Search results cached per query — recomputing the fuzzy rank over the
     /// whole file index every frame was making overlays jank on big projects.
     switcher_cache: Option<(String, Vec<FileMatch>)>,
     palette_cache: Option<(String, Vec<PaletteEntry>)>,
     find_cache: Option<(String, Vec<Match>)>,
-    /// Test override for where settings/recent live (None ÔåÆ user config dir).
+    /// Test override for where settings/recent live (None → user config dir).
     settings_dir: Option<PathBuf>,
     error: Option<String>,
 }
@@ -436,7 +436,7 @@ impl Glyph {
         if let Some(path) = initial_path {
             app.record_open(&path);
         } else {
-            // No CLI argument: restore the last session ÔÇö workspace, file
+            // No CLI argument: restore the last session — workspace, file
             // and caret. Silent: no dialogs, no switcher popping up.
             let session = load_session(settings_dir.as_deref());
             if let Some(workspace) = session.workspace.clone() {
@@ -472,7 +472,7 @@ impl Glyph {
             ThemeName::Light => Theme::everforest(font_size),
             ThemeName::Everforest => Theme::dark(font_size),
         };
-        // Fonts don't change with the mood ÔÇö colors only. Re-running
+        // Fonts don't change with the mood — colors only. Re-running
         // set_fonts would rebuild the atlas under live galleys.
         self.theme.install_colors(ctx);
         // Cached galleys bake in old colors; re-lay-out every visible line.
@@ -509,7 +509,7 @@ impl Glyph {
             if self.buffer.path() == Some(path.as_path()) {
                 return;
             }
-            self.error = Some("Unsaved changes ÔÇö save with Ctrl+S before switching files".into());
+            self.error = Some("Unsaved changes — save with Ctrl+S before switching files".into());
             return;
         }
         match Buffer::open(&path) {
@@ -565,7 +565,7 @@ impl Glyph {
         let mut dirs: Vec<BrowseEntry> = Vec::new();
         let mut files: Vec<BrowseEntry> = Vec::new();
 
-        // Quick jump home ÔÇö always available (except when already there).
+        // Quick jump home — always available (except when already there).
         if let Some(home) = dirs::home_dir() {
             if home != self.browser.dir {
                 dirs.push(BrowseEntry {
@@ -651,7 +651,7 @@ impl Glyph {
         out
     }
 
-    /// An existing directory spelled out in the filter (`C:\ÔÇª`, `~\ÔÇª`, `~`).
+    /// An existing directory spelled out in the filter (`C:\…`, `~\…`, `~`).
     fn browser_path_target(&self) -> Option<PathBuf> {
         let raw = self.browser.filter.trim();
         if raw.is_empty() {
@@ -727,7 +727,7 @@ impl Glyph {
             return None;
         };
 
-        // ÔåÆ always steps into a directory.
+        // → always steps into a directory.
         if right && chosen.is_dir {
             self.browser.dir = chosen.path.clone();
             self.browser.filter.clear();
@@ -808,7 +808,7 @@ impl Glyph {
                     &self.theme,
                     "glyph-browser-filter",
                     &mut self.browser.filter,
-                    "FilterÔÇª",
+                    "Filter…",
                     focus,
                 );
                 ui.add_space(8.0);
@@ -843,9 +843,9 @@ impl Glyph {
                 }
                 ui.add_space(8.0);
                 let footer = if self.browser.workspace_mode {
-                    "ÔåæÔåô select   ÔåÆ enter dir   ÔåÁ open/set   ÔîâÔåÁ set this dir   esc close"
+                    "↑↓ select   → enter dir   ↵ open/set   ⌃↵ set this dir   esc close"
                 } else {
-                    "ÔåæÔåô select   ÔåÆ enter dir   ÔåÁ open    esc close"
+                    "↑↓ select   → enter dir   ↵ open    esc close"
                 };
                 ui.label(egui::RichText::new(footer).small().color(self.theme.muted));
             });
@@ -895,7 +895,7 @@ impl Glyph {
     }
 
     /// Combined command + file entries for the current palette query.
-    /// Cached per query ÔÇö see `search_matches`.
+    /// Cached per query — see `search_matches`.
     fn palette_entries(&mut self) -> Vec<PaletteEntry> {
         let q = self.palette.query.trim().to_string();
         if let Some((cached_q, cached)) = &self.palette_cache {
@@ -1022,7 +1022,7 @@ impl Glyph {
                     &self.theme,
                     "glyph-palette-query",
                     &mut self.palette.query,
-                    "Type a command or file nameÔÇª",
+                    "Type a command or file name…",
                     focus,
                 );
                 ui.add_space(8.0);
@@ -1071,7 +1071,7 @@ impl Glyph {
                 }
                 ui.add_space(8.0);
                 ui.label(
-                    egui::RichText::new("ÔåæÔåô select   ÔåÁ run    esc close")
+                    egui::RichText::new("↑↓ select   ↵ run    esc close")
                         .small()
                         .color(self.theme.muted),
                 );
@@ -1196,7 +1196,7 @@ impl Glyph {
         self.last_edit = Some(Instant::now());
         self.search.close_all();
         self.switcher.open = false;
-        self.error = Some(format!("Replaced {count} occurrence(s) ÔÇö Ctrl+Z undoes"));
+        self.error = Some(format!("Replaced {count} occurrence(s) — Ctrl+Z undoes"));
     }
 
     fn parse_goto(&self) -> Option<(usize, usize)> {
@@ -1242,7 +1242,7 @@ impl Glyph {
                     let raw = text.lines().nth(m.line).unwrap_or("");
                     let trimmed = raw.trim();
                     if trimmed.chars().count() > 120 {
-                        format!("{}ÔÇª", trimmed.chars().take(119).collect::<String>())
+                        format!("{}…", trimmed.chars().take(119).collect::<String>())
                     } else {
                         trimmed.to_string()
                     }
@@ -1264,7 +1264,7 @@ impl Glyph {
 
     fn update_search(&mut self, ui: &mut egui::Ui) -> SearchAction {
         // Live follow: as the query changes, jump to (and select) its first
-        // match so the view scrolls there immediately ÔÇö Enter is only needed
+        // match so the view scrolls there immediately — Enter is only needed
         // to cycle onward.
         if (self.search.find_open || self.search.replace_open)
             && self.search.followed_query != self.search.query
@@ -1457,12 +1457,12 @@ impl Glyph {
                     &self.theme,
                     "glyph-find-query",
                     &mut self.search.query,
-                    "Search in fileÔÇª",
+                    "Search in file…",
                     focus,
                 );
                 ui.add_space(8.0);
                 ui.label(
-                    egui::RichText::new("ÔåÁ / ÔçºÔåÁ next / previous    esc close")
+                    egui::RichText::new("↵ / ⇧↵ next / previous    esc close")
                         .small()
                         .color(self.theme.muted),
                 );
@@ -1496,7 +1496,7 @@ impl Glyph {
                     &self.theme,
                     "glyph-replace-query",
                     &mut self.search.query,
-                    "SearchÔÇª",
+                    "Search…",
                     focus,
                 );
                 ui.add_space(4.0);
@@ -1505,7 +1505,7 @@ impl Glyph {
                     &self.theme,
                     "glyph-replace-with",
                     &mut self.search.replacement,
-                    "Replace withÔÇª (empty deletes)",
+                    "Replace with… (empty deletes)",
                     false,
                 );
                 ui.add_space(8.0);
@@ -1519,7 +1519,7 @@ impl Glyph {
                 });
                 ui.add_space(4.0);
                 ui.label(
-                    egui::RichText::new("ÔîâÔåÁ replace next   ÔîâÔçºÔåÁ replace all   esc close")
+                    egui::RichText::new("⌃↵ replace next   ⌃⇧↵ replace all   esc close")
                         .small()
                         .color(self.theme.muted),
                 );
@@ -1550,7 +1550,7 @@ impl Glyph {
                 );
                 ui.add_space(8.0);
                 ui.label(
-                    egui::RichText::new("ÔåÁ go    esc close")
+                    egui::RichText::new("↵ go    esc close")
                         .small()
                         .color(self.theme.muted),
                 );
@@ -1588,7 +1588,7 @@ impl Glyph {
                     &self.theme,
                     "glyph-ws-query",
                     &mut self.search.ws_query,
-                    "Search all filesÔÇª",
+                    "Search all files…",
                     focus,
                 );
                 ui.add_space(8.0);
@@ -1628,7 +1628,7 @@ impl Glyph {
                 }
                 ui.add_space(8.0);
                 ui.label(
-                    egui::RichText::new("ÔåæÔåô select   ÔåÁ open    esc close")
+                    egui::RichText::new("↑↓ select   ↵ open    esc close")
                         .small()
                         .color(self.theme.muted),
                 );
@@ -1736,7 +1736,7 @@ impl Glyph {
             .show(ctx, |ui| {
                 ui.set_width(590.0);
                 let title = match self.workspace_root.as_ref().and_then(|p| p.file_name()) {
-                    Some(ws) => format!("Find a file ÔÇö {}", ws.to_string_lossy()),
+                    Some(ws) => format!("Find a file — {}", ws.to_string_lossy()),
                     None => "Find a file".to_string(),
                 };
                 ui.label(egui::RichText::new(title).small().color(self.theme.muted));
@@ -1745,7 +1745,7 @@ impl Glyph {
                     TextEdit::singleline(&mut self.switcher.query)
                         .id(egui::Id::new("glyph-file-query"))
                         .font(self.theme.font_id())
-                        .hint_text("Type to search this workspaceÔÇª")
+                        .hint_text("Type to search this workspace…")
                         .desired_width(f32::INFINITY),
                 );
                 if self.switcher.focus_query {
@@ -1758,7 +1758,7 @@ impl Glyph {
                     let message = if let Some(error) = &self.workspace_error {
                         error.as_str()
                     } else if self.workspace_root.is_some() {
-                        "Indexing workspaceÔÇª"
+                        "Indexing workspace…"
                     } else {
                         "Open a workspace with Ctrl+Shift+O"
                     };
@@ -1783,7 +1783,7 @@ impl Glyph {
                 }
                 ui.add_space(8.0);
                 ui.label(
-                    egui::RichText::new("ÔåæÔåô select   ÔåÁ open   esc close")
+                    egui::RichText::new("↑↓ select   ↵ open   esc close")
                         .small()
                         .color(self.theme.muted),
                 );
@@ -1868,12 +1868,12 @@ impl Glyph {
                     &self.theme,
                     "glyph-save-as-path",
                     &mut self.save_as.path,
-                    "Full file pathÔÇª",
+                    "Full file path…",
                     focus,
                 );
                 ui.add_space(8.0);
                 ui.label(
-                    egui::RichText::new("ÔåÁ save    esc close")
+                    egui::RichText::new("↵ save    esc close")
                         .small()
                         .color(self.theme.muted),
                 );
@@ -1885,7 +1885,7 @@ impl Glyph {
     fn reveal_in_file_pilot(&mut self) {
         let dir = self.browse_root();
         let Some(exe) = self.file_pilot_exe() else {
-            self.error = Some("File Pilot not found ÔÇö set file_pilot in settings.json".into());
+            self.error = Some("File Pilot not found — set file_pilot in settings.json".into());
             return;
         };
         match std::process::Command::new(&exe).arg(&dir).spawn() {
@@ -1934,10 +1934,10 @@ impl Glyph {
 
                     ui.label(muted(self.file_label()));
                     if let Some(ws) = self.workspace_root.as_ref().and_then(|p| p.file_name()) {
-                        ui.label(muted(format!("┬À {}", ws.to_string_lossy())));
+                        ui.label(muted(format!("· {}", ws.to_string_lossy())));
                     }
                     if self.buffer.dirty() {
-                        ui.label(egui::RichText::new("ÔùÅ").small().color(self.theme.accent));
+                        ui.label(egui::RichText::new("●").small().color(self.theme.accent));
                     }
                     ui.label(muted(format!("Ln {}, Col {}", line + 1, col + 1)));
                     ui.label(muted(format!("{} lines", self.buffer.line_count())));
@@ -2219,7 +2219,7 @@ impl eframe::App for Glyph {
                     self.workspace = Some(index);
                     self.workspace_error = None;
                     self.switcher.selected = 0;
-                    // Fresh index ÔÇö any cached file results are stale.
+                    // Fresh index — any cached file results are stale.
                     self.switcher_cache = None;
                     self.palette_cache = None;
                 }
