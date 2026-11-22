@@ -1800,11 +1800,16 @@ impl Hush {
         // The test harness must never launch real GUI apps.
         #[cfg(not(test))]
         {
-            if let Some(local) = dirs::executable_dir() {
-                let candidate = local.join("FilePilot").join("FPilot.exe");
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
+            // Standard File Pilot install locations.
+            let candidates = [
+                dirs::data_local_dir()
+                    .map(|d| d.join("Programs").join("FilePilot").join("FPilot.exe")),
+                dirs::data_local_dir()
+                    .map(|d| d.join("Programs").join("File Pilot").join("FPilot.exe")),
+                dirs::data_local_dir().map(|d| d.join("FilePilot").join("FPilot.exe")),
+            ];
+            if let Some(found) = candidates.into_iter().flatten().find(|c| c.is_file()) {
+                return Some(found);
             }
         }
         None
@@ -1981,10 +1986,20 @@ impl Hush {
 impl eframe::App for Hush {
     fn ui(&mut self, ui: &mut eframe::egui::Ui, _frame: &mut eframe::Frame) {
         // Theme & font-size controls. `+` is Shift+= on most layouts, so
-        // accept both keys for zoom-in.
+        // accept both for zoom-in, and plain/shifted `-` for zoom-out.
         let zoom_in = ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Equals))
             || ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Plus));
-        let zoom_out = ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Minus));
+        let zoom_out = ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Minus))
+            || ui.input_mut(|i| {
+                i.consume_key(
+                    Modifiers {
+                        ctrl: true,
+                        shift: true,
+                        ..Modifiers::NONE
+                    },
+                    Key::Minus,
+                )
+            });
         if zoom_in {
             self.set_font_size(ui.ctx(), self.theme.font_size + 1.0);
         }

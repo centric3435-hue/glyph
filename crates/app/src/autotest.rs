@@ -780,6 +780,15 @@ fn font_size_keys_scale_and_persist() {
         "plus works as zoom-in too"
     );
 
+    // Ctrl+Shift+- (underscore position) also zooms out, symmetric with '+'.
+    key(&h, eframe::egui::Key::Minus, true, true);
+    frames(&mut h, 2);
+    assert_eq!(
+        h.state().font_size(),
+        after_shrink,
+        "shifted minus zooms out too"
+    );
+
     let final_size = h.state().font_size();
     let settings = std::fs::read_to_string(config.join("settings.json")).unwrap();
     assert!(
