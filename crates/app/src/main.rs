@@ -1,5 +1,8 @@
 mod app;
+#[cfg(test)]
+mod autotest;
 mod editor;
+mod highlight_worker;
 mod theme;
 
 use app::Hush;

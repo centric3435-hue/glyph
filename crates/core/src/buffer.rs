@@ -180,7 +180,8 @@ impl Buffer {
 
     /// Replace char range [start, end) with `inserted`. Records one
     /// (possibly coalesced) undo step; clears the redo stack.
-    pub fn edit(&mut self, start: usize, end: usize, inserted: &str) {
+    /// Returns true when this edit started a NEW undo group.
+    pub fn edit(&mut self, start: usize, end: usize, inserted: &str) -> bool {
         let len = self.len_chars();
         let start = start.min(len);
         let end = end.min(len).max(start);
@@ -208,37 +209,36 @@ impl Buffer {
                     last.removed.push_str(&removed);
                 }
             }
+            self.dirty = true;
+            false
         } else {
             self.undo.push(Edit {
                 start,
                 removed,
                 inserted: inserted.to_string(),
             });
+            self.redo.clear();
+            self.dirty = true;
+            true
         }
-        self.redo.clear();
-        self.dirty = true;
     }
 
-    /// Undo one edit group. Returns true if something was undone.
-    pub fn undo(&mut self) -> bool {
-        let Some(e) = self.undo.pop() else {
-            return false;
-        };
-        let inv = e.clone();
-        self.redo.push(inv);
-        self.apply_edit(&e.inverse());
-        true
+    /// Undo one edit group. Returns the *applied* change: at `start`,
+    /// `removed` (what was there) became `inserted` (what is there now).
+    pub fn undo(&mut self) -> Option<Edit> {
+        let e = self.undo.pop()?;
+        self.redo.push(e.clone());
+        let applied = e.inverse();
+        self.apply_edit(&applied);
+        Some(applied)
     }
 
-    /// Redo one edit group. Returns true if something was redone.
-    pub fn redo(&mut self) -> bool {
-        let Some(e) = self.redo.pop() else {
-            return false;
-        };
-        let inv = e.clone();
-        self.undo.push(inv);
+    /// Redo one edit group. Returns the *applied* change, same contract.
+    pub fn redo(&mut self) -> Option<Edit> {
+        let e = self.redo.pop()?;
+        self.undo.push(e.clone());
         self.apply_edit(&e);
-        true
+        Some(e)
     }
 
     /// Apply an edit *directly*, without touching the undo stacks.
@@ -354,11 +354,11 @@ mod tests {
         assert_eq!(b.text(), "hello, world");
         assert!(b.dirty());
 
-        assert!(b.undo());
+        assert!(b.undo().is_some());
         assert_eq!(b.text(), "hello world");
-        assert!(b.redo());
+        assert!(b.redo().is_some());
         assert_eq!(b.text(), "hello, world");
-        assert!(b.undo()); // can keep bouncing between undo and redo
+        assert!(b.undo().is_some()); // can keep bouncing between undo and redo
         assert_eq!(b.text(), "hello world");
     }
 
@@ -388,7 +388,7 @@ mod tests {
         assert_eq!(b.text(), "abc");
         b.undo();
         assert_eq!(b.text(), "");
-        assert!(!b.undo());
+        assert!(b.undo().is_none());
     }
 
     #[test]
@@ -433,7 +433,7 @@ mod tests {
         b.edit(3, 3, "d");
         b.undo();
         b.edit(3, 3, "e");
-        assert!(!b.redo());
+        assert!(b.redo().is_none());
         assert_eq!(b.text(), "abce");
     }
 

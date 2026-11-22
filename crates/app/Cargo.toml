@@ -5,5 +5,7 @@ edition.workspace = true
 
 [dependencies]
 eframe = "0.37.0"
+egui_kittest = { version = "0.37.0", features = ["eframe", "wgpu"] }
 hush-core = { path = "../core" }
+image = "0.25.10"
 rfd = "0.18.0"

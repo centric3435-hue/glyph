@@ -1,6 +1,7 @@
 //! The theme: one place for every design decision. Minimal & calm.
 
 use eframe::egui::{self, Color32, FontData, FontDefinitions, FontId, TextStyle, Visuals};
+use hush_core::highlight::Style;
 
 pub struct Theme {
     pub bg: Color32,
@@ -37,7 +38,19 @@ impl Theme {
         // --- fonts -------------------------------------------------------
         let mut fonts = FontDefinitions::default();
         // Prefer a local JetBrains Mono; fall back to egui's built-ins.
-        if let Ok(bytes) = std::fs::read("assets/fonts/JetBrainsMono-Regular.ttf") {
+        // Try CWD-relative first (running from the repo), then the manifest
+        // path (tests, or running the exe from anywhere else).
+        let font_candidates = [
+            "assets/fonts/JetBrainsMono-Regular.ttf".to_string(),
+            format!(
+                "{}/../../assets/fonts/JetBrainsMono-Regular.ttf",
+                env!("CARGO_MANIFEST_DIR")
+            ),
+        ];
+        if let Some(bytes) = font_candidates
+            .iter()
+            .find_map(|p| std::fs::read(p).ok())
+        {
             fonts
                 .font_data
                 .insert(self.mono_family.clone(), FontData::from_owned(bytes).into());
@@ -72,5 +85,20 @@ impl Theme {
         visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, self.hairline);
         visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, self.fg);
         ctx.set_visuals_of(egui::Theme::Dark, visuals);
+    }
+
+    /// Syntax colors — a calm nord-inspired set. Identifiers stay base fg.
+    pub fn style_color(&self, style: Style) -> Color32 {
+        match style {
+            Style::Normal => self.fg,
+            Style::Keyword => Color32::from_rgb(0x81, 0xA1, 0xC1), // nord blue
+            Style::Str => Color32::from_rgb(0xA3, 0xBE, 0x8C),    // nord green
+            Style::Comment => self.muted,
+            Style::Number => Color32::from_rgb(0xB4, 0x8E, 0xAD), // nord purple
+            Style::Function => Color32::from_rgb(0x88, 0xC0, 0xD0), // frost cyan
+            Style::Type => self.accent,                           // frost teal
+            Style::Constant => Color32::from_rgb(0xD0, 0x87, 0x70), // nord orange
+            Style::Property => Color32::from_rgb(0xD8, 0xDE, 0xE9), // near-white
+        }
     }
 }
