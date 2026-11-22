@@ -190,81 +190,85 @@ struct CommandDef {
     run: fn(&mut Hush, &egui::Context),
 }
 
-fn command_list() -> Vec<CommandDef> {
-    vec![
-        CommandDef {
-            label: "Toggle theme",
-            shortcut: "Ctrl+Shift+D",
-            run: |hush, ctx| hush.toggle_theme(ctx),
-        },
-        CommandDef {
-            label: "Increase font size",
-            shortcut: "Ctrl+Plus",
-            run: |hush, ctx| hush.set_font_size(ctx, hush.theme.font_size + 1.0),
-        },
-        CommandDef {
-            label: "Decrease font size",
-            shortcut: "Ctrl+Minus",
-            run: |hush, ctx| hush.set_font_size(ctx, hush.theme.font_size - 1.0),
-        },
-        CommandDef {
-            label: "Find in file",
-            shortcut: "Ctrl+F",
-            run: |hush, _ctx| {
-                hush.switcher.open = false;
-                hush.search.open_find();
+static COMMANDS: std::sync::OnceLock<Vec<CommandDef>> = std::sync::OnceLock::new();
+
+fn command_list() -> &'static [CommandDef] {
+    COMMANDS.get_or_init(|| {
+        vec![
+            CommandDef {
+                label: "Toggle theme",
+                shortcut: "Ctrl+Shift+D",
+                run: |hush, ctx| hush.toggle_theme(ctx),
             },
-        },
-        CommandDef {
-            label: "Replace",
-            shortcut: "Ctrl+H",
-            run: |hush, _ctx| {
-                hush.switcher.open = false;
-                hush.search.open_replace();
+            CommandDef {
+                label: "Increase font size",
+                shortcut: "Ctrl+Plus",
+                run: |hush, ctx| hush.set_font_size(ctx, hush.theme.font_size + 1.0),
             },
-        },
-        CommandDef {
-            label: "Go to line",
-            shortcut: "Ctrl+G",
-            run: |hush, _ctx| {
-                hush.switcher.open = false;
-                hush.search.open_goto();
+            CommandDef {
+                label: "Decrease font size",
+                shortcut: "Ctrl+Minus",
+                run: |hush, ctx| hush.set_font_size(ctx, hush.theme.font_size - 1.0),
             },
-        },
-        CommandDef {
-            label: "Search workspace",
-            shortcut: "Ctrl+Shift+F",
-            run: |hush, _ctx| {
-                hush.switcher.open = false;
-                hush.search.open_ws();
+            CommandDef {
+                label: "Find in file",
+                shortcut: "Ctrl+F",
+                run: |hush, _ctx| {
+                    hush.switcher.open = false;
+                    hush.search.open_find();
+                },
             },
-        },
-        CommandDef {
-            label: "Find file in workspace",
-            shortcut: "Ctrl+P",
-            run: |hush, _ctx| hush.open_switcher(),
-        },
-        CommandDef {
-            label: "Save file",
-            shortcut: "Ctrl+S",
-            run: |hush, _ctx| hush.save(),
-        },
-        CommandDef {
-            label: "Open file…",
-            shortcut: "Ctrl+O",
-            run: |hush, _ctx| hush.open_browser(false),
-        },
-        CommandDef {
-            label: "Open workspace…",
-            shortcut: "Ctrl+Shift+O",
-            run: |hush, _ctx| hush.open_browser(true),
-        },
-        CommandDef {
-            label: "Reveal in File Pilot",
-            shortcut: "",
-            run: |hush, _ctx| hush.reveal_in_file_pilot(),
-        },
-    ]
+            CommandDef {
+                label: "Replace",
+                shortcut: "Ctrl+H",
+                run: |hush, _ctx| {
+                    hush.switcher.open = false;
+                    hush.search.open_replace();
+                },
+            },
+            CommandDef {
+                label: "Go to line",
+                shortcut: "Ctrl+G",
+                run: |hush, _ctx| {
+                    hush.switcher.open = false;
+                    hush.search.open_goto();
+                },
+            },
+            CommandDef {
+                label: "Search workspace",
+                shortcut: "Ctrl+Shift+F",
+                run: |hush, _ctx| {
+                    hush.switcher.open = false;
+                    hush.search.open_ws();
+                },
+            },
+            CommandDef {
+                label: "Find file in workspace",
+                shortcut: "Ctrl+P",
+                run: |hush, _ctx| hush.open_switcher(),
+            },
+            CommandDef {
+                label: "Save file",
+                shortcut: "Ctrl+S",
+                run: |hush, _ctx| hush.save(),
+            },
+            CommandDef {
+                label: "Open file…",
+                shortcut: "Ctrl+O",
+                run: |hush, _ctx| hush.open_browser(false),
+            },
+            CommandDef {
+                label: "Open workspace…",
+                shortcut: "Ctrl+Shift+O",
+                run: |hush, _ctx| hush.open_browser(true),
+            },
+            CommandDef {
+                label: "Reveal in File Pilot",
+                shortcut: "",
+                run: |hush, _ctx| hush.reveal_in_file_pilot(),
+            },
+        ]
+    })
 }
 
 #[derive(Clone)]
@@ -361,6 +365,11 @@ pub struct Hush {
     browser: BrowserState,
     save_as: SaveAsState,
     file_pilot: Option<String>,
+    /// Search results cached per query — recomputing the fuzzy rank over the
+    /// whole file index every frame was making overlays jank on big projects.
+    switcher_cache: Option<(String, Vec<FileMatch>)>,
+    palette_cache: Option<(String, Vec<PaletteEntry>)>,
+    find_cache: Option<(String, Vec<Match>)>,
     /// Test override for where settings/recent live (None → user config dir).
     settings_dir: Option<PathBuf>,
     error: Option<String>,
@@ -414,6 +423,9 @@ impl Hush {
             browser: BrowserState::default(),
             save_as: SaveAsState::default(),
             file_pilot: settings.file_pilot.clone(),
+            switcher_cache: None,
+            palette_cache: None,
+            find_cache: None,
             settings_dir: settings_dir.clone(),
             error,
         };
@@ -879,18 +891,25 @@ impl Hush {
     }
 
     /// Combined command + file entries for the current palette query.
-    fn palette_entries(&self) -> Vec<PaletteEntry> {
-        let q = self.palette.query.trim();
+    /// Cached per query — see `search_matches`.
+    fn palette_entries(&mut self) -> Vec<PaletteEntry> {
+        let q = self.palette.query.trim().to_string();
+        if let Some((cached_q, cached)) = &self.palette_cache {
+            if *cached_q == q {
+                return cached.clone();
+            }
+        }
+
         let mut entries: Vec<PaletteEntry> = command_list()
             .iter()
             .enumerate()
             .filter_map(|(index, command)| {
-                hush_core::workspace::fuzzy_score(command.label, q)
+                hush_core::workspace::fuzzy_score(command.label, &q)
                     .map(|score| PaletteEntry::Command { index, score })
             })
             .collect();
         if let Some(index) = self.workspace.as_ref() {
-            for file in index.search(q, &self.recent, unix_now(), SWITCHER_LIMIT) {
+            for file in index.search(&q, &self.recent, unix_now(), SWITCHER_LIMIT) {
                 entries.push(PaletteEntry::File(file));
             }
         }
@@ -908,6 +927,7 @@ impl Hush {
             });
         }
         entries.truncate(SWITCHER_LIMIT.max(8));
+        self.palette_cache = Some((q, entries.clone()));
         entries
     }
 
@@ -1088,19 +1108,26 @@ impl Hush {
     // ---- search overlays ----------------------------------------------------
 
     /// The active find matches, recomputed per frame while an overlay is open.
-    fn find_matches(&self) -> Vec<Match> {
-        if self.search.find_open || self.search.replace_open {
-            search::find_all(
-                &self.buffer.text(),
-                &self.search.query,
-                SearchOptions::default(),
-            )
-        } else {
-            Vec::new()
+    fn find_matches(&mut self) -> Vec<Match> {
+        if !(self.search.find_open || self.search.replace_open) {
+            return Vec::new();
         }
+        let query = self.search.query.clone();
+        if let Some((cached_q, cached)) = &self.find_cache {
+            if *cached_q == query {
+                return cached.clone();
+            }
+        }
+        let matches = search::find_all(
+            &self.buffer.text(),
+            &self.search.query,
+            SearchOptions::default(),
+        );
+        self.find_cache = Some((query, matches.clone()));
+        matches
     }
 
-    fn find_markers(&self) -> Vec<FindMarker> {
+    fn find_markers(&mut self) -> Vec<FindMarker> {
         if !(self.search.find_open || self.search.replace_open) {
             return Vec::new();
         }
@@ -1622,18 +1649,22 @@ impl Hush {
         persist_recent_in(self.settings_dir.as_deref(), &self.recent);
     }
 
-    fn search_matches(&self) -> Vec<FileMatch> {
-        self.workspace
+    /// Switcher results, cached per query so typing costs one search per
+    /// keystroke instead of one per frame.
+    fn search_matches(&mut self) -> Vec<FileMatch> {
+        let query = self.switcher.query.clone();
+        if let Some((cached_q, cached)) = &self.switcher_cache {
+            if *cached_q == query {
+                return cached.clone();
+            }
+        }
+        let hits = self
+            .workspace
             .as_ref()
-            .map(|index| {
-                index.search(
-                    &self.switcher.query,
-                    &self.recent,
-                    unix_now(),
-                    SWITCHER_LIMIT,
-                )
-            })
-            .unwrap_or_default()
+            .map(|index| index.search(&query, &self.recent, unix_now(), SWITCHER_LIMIT))
+            .unwrap_or_default();
+        self.switcher_cache = Some((query, hits.clone()));
+        hits
     }
 
     fn update_switcher_keys(&mut self, ui: &mut egui::Ui) -> Option<PathBuf> {
@@ -1700,11 +1731,11 @@ impl Hush {
             .frame(frame)
             .show(ctx, |ui| {
                 ui.set_width(590.0);
-                ui.label(
-                    egui::RichText::new("Find a file")
-                        .small()
-                        .color(self.theme.muted),
-                );
+                let title = match self.workspace_root.as_ref().and_then(|p| p.file_name()) {
+                    Some(ws) => format!("Find a file — {}", ws.to_string_lossy()),
+                    None => "Find a file".to_string(),
+                };
+                ui.label(egui::RichText::new(title).small().color(self.theme.muted));
                 ui.add_space(8.0);
                 let response = ui.add(
                     TextEdit::singleline(&mut self.switcher.query)
@@ -1898,6 +1929,9 @@ impl Hush {
                     let muted = |s: String| egui::RichText::new(s).small().color(self.theme.muted);
 
                     ui.label(muted(self.file_label()));
+                    if let Some(ws) = self.workspace_root.as_ref().and_then(|p| p.file_name()) {
+                        ui.label(muted(format!("· {}", ws.to_string_lossy())));
+                    }
                     if self.buffer.dirty() {
                         ui.label(egui::RichText::new("●").small().color(self.theme.accent));
                     }
@@ -1953,7 +1987,7 @@ impl Hush {
         self.palette.open
     }
 
-    pub(crate) fn palette_results(&self) -> Vec<String> {
+    pub(crate) fn palette_results(&mut self) -> Vec<String> {
         self.palette_entries()
             .into_iter()
             .map(|e| e.label())
@@ -2048,7 +2082,7 @@ impl Hush {
         self.switcher.open
     }
 
-    pub(crate) fn switcher_results(&self) -> Vec<String> {
+    pub(crate) fn switcher_results(&mut self) -> Vec<String> {
         self.search_matches()
             .into_iter()
             .map(|file| file.display)
@@ -2181,6 +2215,9 @@ impl eframe::App for Hush {
                     self.workspace = Some(index);
                     self.workspace_error = None;
                     self.switcher.selected = 0;
+                    // Fresh index — any cached file results are stale.
+                    self.switcher_cache = None;
+                    self.palette_cache = None;
                 }
                 Err(error) => self.workspace_error = Some(error),
             }
@@ -2226,6 +2263,7 @@ impl eframe::App for Hush {
         if !interaction.edits.is_empty() {
             self.last_edit = Some(Instant::now());
             self.highlight.invalidate();
+            self.find_cache = None; // the text changed; matches move
         }
 
         // Debounced rehighlight after typing pauses.

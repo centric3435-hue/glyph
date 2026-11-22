@@ -232,7 +232,7 @@ fn workspace_switcher_searches_and_opens_without_editing_current_buffer() {
         h.event(eframe::egui::Event::Text(c.to_string()));
         h.step();
     }
-    let results = h.state().switcher_results();
+    let results = h.state_mut().switcher_results();
     assert_eq!(results[0], "src/main.py");
     assert_eq!(
         h.state().buffer_text(),
@@ -828,7 +828,7 @@ fn palette_lists_commands_and_files() {
     frames(&mut h, 2);
 
     // No query: commands listed first, recent/known files after.
-    let results = h.state().palette_results();
+    let results = h.state_mut().palette_results();
     assert!(
         results.iter().any(|r| r.contains("Toggle theme")),
         "commands listed: {results:?}"
@@ -839,7 +839,7 @@ fn palette_lists_commands_and_files() {
         h.event(eframe::egui::Event::Text(c.to_string()));
         h.step();
     }
-    let results = h.state().palette_results();
+    let results = h.state_mut().palette_results();
     assert_eq!(
         results[0], "Toggle theme",
         "command ranked first: {results:?}"
