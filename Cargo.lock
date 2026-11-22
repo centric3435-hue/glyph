@@ -1612,6 +1612,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "glyph-app"
+version = "0.1.0"
+dependencies = [
+ "dirs",
+ "eframe",
+ "egui_kittest",
+ "glyph-core",
+ "image",
+ "rfd",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "glyph-core"
+version = "0.1.0"
+dependencies = [
+ "ignore",
+ "ropey",
+ "serde",
+ "tempfile",
+ "tree-sitter",
+ "tree-sitter-css",
+ "tree-sitter-highlight",
+ "tree-sitter-html",
+ "tree-sitter-java",
+ "tree-sitter-javascript",
+ "tree-sitter-json",
+ "tree-sitter-python",
+ "tree-sitter-rust",
+ "tree-sitter-typescript",
+]
+
+[[package]]
 name = "gpu-allocator"
 version = "0.28.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1698,41 +1733,6 @@ name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
-
-[[package]]
-name = "hush-app"
-version = "0.1.0"
-dependencies = [
- "dirs",
- "eframe",
- "egui_kittest",
- "hush-core",
- "image",
- "rfd",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "hush-core"
-version = "0.1.0"
-dependencies = [
- "ignore",
- "ropey",
- "serde",
- "tempfile",
- "tree-sitter",
- "tree-sitter-css",
- "tree-sitter-highlight",
- "tree-sitter-html",
- "tree-sitter-java",
- "tree-sitter-javascript",
- "tree-sitter-json",
- "tree-sitter-python",
- "tree-sitter-rust",
- "tree-sitter-typescript",
-]
 
 [[package]]
 name = "icu_collections"

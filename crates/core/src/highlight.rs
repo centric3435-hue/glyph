@@ -31,7 +31,7 @@ pub const ALL_LANGS: [Lang; 9] = [
     Lang::Java,
 ];
 
-/// The styles hush colors. Everything else renders as normal text —
+/// The styles glyph colors. Everything else renders as normal text —
 /// variable identifiers stay the base color, which keeps the page calm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Style {
@@ -172,7 +172,7 @@ impl HighlightEngine {
             self.configs.insert(
                 lang,
                 config
-                    .inspect_err(|e| eprintln!("hush: {lang:?} query error: {e}"))
+                    .inspect_err(|e| eprintln!("glyph: {lang:?} query error: {e}"))
                     .ok()
                     .map(std::sync::Arc::new),
             );

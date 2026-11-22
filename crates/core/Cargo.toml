@@ -1,5 +1,5 @@
 [package]
-name = "hush-core"
+name = "glyph-core"
 version.workspace = true
 edition.workspace = true
 

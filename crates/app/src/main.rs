@@ -9,23 +9,40 @@ mod highlight_worker;
 mod theme;
 mod workspace_worker;
 
-use app::Hush;
+use app::Glyph;
 use std::path::PathBuf;
+
+/// The window/taskbar icon — the app logo, shipped inside the binary.
+fn load_icon() -> Option<eframe::egui::IconData> {
+    let bytes = include_bytes!("../../../assets/icon.png");
+    let image = image::load_from_memory(bytes).ok()?.into_rgba8();
+    let (width, height) = image.dimensions();
+    Some(eframe::egui::IconData {
+        rgba: image.into_raw(),
+        width,
+        height,
+    })
+}
 
 fn main() -> eframe::Result<()> {
     let path = std::env::args().nth(1).map(PathBuf::from);
 
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_inner_size([1100.0, 750.0])
+        .with_min_inner_size([480.0, 320.0])
+        .with_title("glyph");
+    if let Some(icon) = load_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+
     let native_options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1100.0, 750.0])
-            .with_min_inner_size([480.0, 320.0])
-            .with_title("hush"),
+        viewport,
         ..Default::default()
     };
 
     eframe::run_native(
-        "hush",
+        "glyph",
         native_options,
-        Box::new(|cc| Ok(Box::new(Hush::new(cc, path)))),
+        Box::new(|cc| Ok(Box::new(Glyph::new(cc, path)))),
     )
 }

@@ -1,6 +1,6 @@
 //! Background workspace indexing. New scans supersede older requests.
 
-use hush_core::workspace::WorkspaceIndex;
+use glyph_core::workspace::WorkspaceIndex;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
@@ -15,7 +15,7 @@ impl WorkspaceWorker {
         let (tx, requests) = channel::<(u64, PathBuf)>();
         let (results, rx) = channel();
         std::thread::Builder::new()
-            .name("hush-workspace-index".into())
+            .name("glyph-workspace-index".into())
             .spawn(move || {
                 while let Ok((mut generation, mut root)) = requests.recv() {
                     while let Ok((next_generation, next_root)) = requests.try_recv() {

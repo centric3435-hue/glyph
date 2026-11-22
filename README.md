@@ -1,4 +1,4 @@
-# hush
+# glyph
 
 A fully native, minimal code editor for Windows — Rust + egui, no tabs, no file
 tree, no toolbar. One calm text surface and keyboard-driven overlays.
@@ -26,7 +26,7 @@ cargo test --release                       # 66 tests (core + UI harness)
 Everything else: arrows, Home/End, PageUp/Down, Ctrl+arrows (word jumps),
 Ctrl+A/Z/Y, clipboard. Static caret. Session (file + caret + workspace)
 restores on launch; theme, font size and file frecency persist in
-`%APPDATA%\hush\`.
+`%APPDATA%\glyph\`.
 
 ## Architecture
 
@@ -43,7 +43,7 @@ restores on launch; theme, font size and file frecency persist in
 ```
 cargo build --release
 New-Item -ItemType Directory -Force dist | Out-Null
-Copy-Item target\release\hush-app.exe dist\hush.exe
+Copy-Item target\release\glyph-app.exe dist\glyph.exe
 ```
 
 ## Install as a desktop app
@@ -52,5 +52,5 @@ Copy-Item target\release\hush-app.exe dist\hush.exe
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 ```
 
-Copies the exe to `%LOCALAPPDATA%\Programs\hush`, generates an icon, and puts
+Copies the exe to `%LOCALAPPDATA%\Programs\glyph`, generates an icon, and puts
 shortcuts on the Desktop and in the Start Menu. Re-run after rebuilding.

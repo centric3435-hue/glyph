@@ -1,13 +1,15 @@
-//! The theme: one place for every design decision. Minimal & calm, in two
-//! moods: a nord-inspired dark and a warm paper light. All colors live here.
+//! The theme: one place for every design decision. Minimal & calm, in three
+//! moods: a nord-inspired dark, a warm paper light and Everforest. All
+//! colors live here.
 
 use eframe::egui::{self, Color32, FontData, FontDefinitions, FontId, TextStyle, Visuals};
-use hush_core::highlight::Style;
+use glyph_core::highlight::Style;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThemeName {
     Dark,
     Light,
+    Everforest,
 }
 
 impl ThemeName {
@@ -15,6 +17,7 @@ impl ThemeName {
         match self {
             ThemeName::Dark => "dark",
             ThemeName::Light => "light",
+            ThemeName::Everforest => "everforest",
         }
     }
 
@@ -22,6 +25,7 @@ impl ThemeName {
         match s {
             "dark" => Some(ThemeName::Dark),
             "light" => Some(ThemeName::Light),
+            "everforest" => Some(ThemeName::Everforest),
             _ => None,
         }
     }
@@ -74,6 +78,20 @@ impl Theme {
         }
     }
 
+    /// Everforest — the forest at dusk. The logo's palette.
+    pub fn everforest(font_size: f32) -> Self {
+        Self {
+            name: ThemeName::Everforest,
+            bg: Color32::from_rgb(0x2D, 0x35, 0x3B), // deep charcoal green
+            fg: Color32::from_rgb(0xD3, 0xC6, 0xAA), // warm cream
+            muted: Color32::from_rgb(0x85, 0x92, 0x89), // moss grey
+            hairline: Color32::from_rgb(0x3D, 0x48, 0x4D),
+            accent: Color32::from_rgb(0xA7, 0xC0, 0x80), // forest green
+            font_size,
+            mono_family: "JetBrainsMono".into(),
+        }
+    }
+
     pub fn with_font_size(&self, font_size: f32) -> Self {
         let mut theme = self.clone();
         theme.font_size = font_size.clamp(9.0, 28.0);
@@ -119,10 +137,11 @@ impl Theme {
 
     /// Colors, text sizes and visuals — cheap, safe to re-run any time.
     pub fn install_colors(&self, ctx: &egui::Context) {
-        // Everything is monospace; hush has no proportional UI text.
+        // Everything is monospace; glyph has no proportional UI text.
         let (pref, egui_theme) = match self.name {
             ThemeName::Dark => (egui::ThemePreference::Dark, egui::Theme::Dark),
             ThemeName::Light => (egui::ThemePreference::Light, egui::Theme::Light),
+            ThemeName::Everforest => (egui::ThemePreference::Dark, egui::Theme::Dark),
         };
         // NOTE: we deliberately do NOT call ctx.set_theme(ThemePreference):
         // it makes egui discard and re-run the current pass mid-frame, which
@@ -142,7 +161,7 @@ impl Theme {
 
         // --- visuals -----------------------------------------------------
         let mut visuals = match self.name {
-            ThemeName::Dark => Visuals::dark(),
+            ThemeName::Dark | ThemeName::Everforest => Visuals::dark(),
             ThemeName::Light => Visuals::light(),
         };
         visuals.panel_fill = self.bg;
@@ -178,6 +197,17 @@ impl Theme {
                 Style::Type => self.accent,
                 Style::Constant => Color32::from_rgb(0xB0, 0x56, 0x3A), // clay
                 Style::Property => Color32::from_rgb(0x56, 0x52, 0x4B), // warm gray
+            },
+            ThemeName::Everforest => match style {
+                Style::Normal => self.fg,
+                Style::Keyword => Color32::from_rgb(0xE6, 0x7E, 0x80), // soft red
+                Style::Str => Color32::from_rgb(0xA7, 0xC0, 0x80),     // forest green
+                Style::Comment => self.muted,                          // moss grey
+                Style::Number => Color32::from_rgb(0xDB, 0xBC, 0x7F),  // warm yellow
+                Style::Function => Color32::from_rgb(0x83, 0xC0, 0x92), // aqua
+                Style::Type => Color32::from_rgb(0xDB, 0xBC, 0x7F),    // yellow
+                Style::Constant => Color32::from_rgb(0xE6, 0x98, 0x75), // orange
+                Style::Property => self.fg,                            // warm cream
             },
         }
     }

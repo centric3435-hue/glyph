@@ -2,9 +2,9 @@
 //! scrolling and keyboard handling. Only visible lines are laid out.
 
 use eframe::egui::{self, Align2, Color32, Event, FontId, Key, Modifiers, Pos2, Rect, Sense, Vec2};
-use hush_core::buffer::{self, Buffer};
-use hush_core::cursor::Cursor;
-use hush_core::highlight::Span;
+use glyph_core::buffer::{self, Buffer};
+use glyph_core::cursor::Cursor;
+use glyph_core::highlight::Span;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
@@ -78,7 +78,7 @@ pub struct EditorState {
     #[cfg(test)]
     last_layout: Option<Layout>,
     /// Recent input events, dumped to the debug log when the caret
-    /// misbehaves (see `hush_dbg_log`).
+    /// misbehaves (see `glyph_dbg_log`).
     event_ring: VecDeque<String>,
 }
 
@@ -326,13 +326,13 @@ pub fn show(
     // Caret anomaly watch: teleport-to-start reports the recent event ring
     // to a log file (release builds have no console to print to).
     if state.cursor.head == 0 && prev_head > 0 {
-        hush_dbg_log(&format!(
+        glyph_dbg_log(&format!(
             "caret jumped to 0 (was {prev_head}) edits={edits:?}\n  events: {:?}",
             state.event_ring
         ));
     }
     if (state.scroll_y - prev_scroll_y).abs() > 5.0 * m.row_height {
-        hush_dbg_log(&format!(
+        glyph_dbg_log(&format!(
             "scroll jumped {:.0} -> {:.0} (head {}, {:?})\n  events: {:?}",
             prev_scroll_y,
             state.scroll_y,
@@ -407,9 +407,9 @@ pub struct Interaction {
 
 /// Append-only debug log — catches caret anomalies in release builds where
 /// there is no console. Cheap: only written when something odd happens.
-fn hush_dbg_log(message: &str) {
+fn glyph_dbg_log(message: &str) {
     use std::io::Write;
-    let path = std::env::temp_dir().join("hush-debug.log");
+    let path = std::env::temp_dir().join("glyph-debug.log");
     let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -776,7 +776,7 @@ fn add_signed(value: usize, delta: isize) -> usize {
 }
 
 /// Record an undo/redo's applied change for span transformation.
-fn record_undo_redo(e: &hush_core::buffer::Edit) -> EditRecord {
+fn record_undo_redo(e: &glyph_core::buffer::Edit) -> EditRecord {
     EditRecord {
         start: e.start,
         removed: e.removed.chars().count(),

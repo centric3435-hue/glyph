@@ -5,13 +5,13 @@ use crate::highlight_worker::HighlightHandle;
 use crate::theme::{Theme, ThemeName};
 use crate::workspace_worker::WorkspaceWorker;
 use eframe::egui::{self, Color32, Frame, Key, Margin, Modifiers, Stroke, TextEdit};
-use hush_core::buffer::Buffer;
-use hush_core::fs;
-use hush_core::highlight::lang_for_path;
+use glyph_core::buffer::Buffer;
+use glyph_core::fs;
+use glyph_core::highlight::lang_for_path;
 #[cfg(test)]
-use hush_core::highlight::{Span, Style};
-use hush_core::search::{self, Match, SearchOptions};
-use hush_core::workspace::{FileMatch, RecentEntry, WorkspaceIndex};
+use glyph_core::highlight::{Span, Style};
+use glyph_core::search::{self, Match, SearchOptions};
+use glyph_core::workspace::{FileMatch, RecentEntry, WorkspaceIndex};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -29,7 +29,7 @@ struct Settings {
     theme: String,
     font_size: f32,
     /// Path to File Pilot's exe, for the "Reveal in File Pilot" command.
-    /// Empty/None → auto-detect the standard install location.
+    /// Empty/None â†’ auto-detect the standard install location.
     #[serde(default)]
     file_pilot: Option<String>,
 }
@@ -70,7 +70,7 @@ struct SearchState {
     ws_debounce: Option<Instant>,
     current: usize,
     focus: bool,
-    /// When this overlay was opened — drives the soft fade/slide.
+    /// When this overlay was opened â€” drives the soft fade/slide.
     opened_at: Option<Instant>,
     /// The query whose first match the caret already jumped to. Typing a
     /// new character re-follows; cycling with Enter doesn't.
@@ -128,7 +128,7 @@ impl SearchState {
         self.focus = true;
     }
 
-    /// Eased 0→1 progress of the open animation (1.0 when fully shown).
+    /// Eased 0â†’1 progress of the open animation (1.0 when fully shown).
     fn anim_t(&self) -> f32 {
         let Some(t0) = self.opened_at else {
             return 1.0;
@@ -147,11 +147,11 @@ struct WsMatch {
     snippet: String,
 }
 
-/// Keyboard-driven file browser — replaces the native file dialogs.
+/// Keyboard-driven file browser â€” replaces the native file dialogs.
 #[derive(Default)]
 struct BrowserState {
     open: bool,
-    /// true → Enter on a directory sets it as the workspace.
+    /// true â†’ Enter on a directory sets it as the workspace.
     workspace_mode: bool,
     dir: PathBuf,
     entries: Vec<BrowseEntry>,
@@ -187,7 +187,7 @@ struct PaletteState {
 struct CommandDef {
     label: &'static str,
     shortcut: &'static str,
-    run: fn(&mut Hush, &egui::Context),
+    run: fn(&mut Glyph, &egui::Context),
 }
 
 static COMMANDS: std::sync::OnceLock<Vec<CommandDef>> = std::sync::OnceLock::new();
@@ -198,74 +198,74 @@ fn command_list() -> &'static [CommandDef] {
             CommandDef {
                 label: "Toggle theme",
                 shortcut: "Ctrl+Shift+D",
-                run: |hush, ctx| hush.toggle_theme(ctx),
+                run: |glyph, ctx| glyph.toggle_theme(ctx),
             },
             CommandDef {
                 label: "Increase font size",
                 shortcut: "Ctrl+Plus",
-                run: |hush, ctx| hush.set_font_size(ctx, hush.theme.font_size + 1.0),
+                run: |glyph, ctx| glyph.set_font_size(ctx, glyph.theme.font_size + 1.0),
             },
             CommandDef {
                 label: "Decrease font size",
                 shortcut: "Ctrl+Minus",
-                run: |hush, ctx| hush.set_font_size(ctx, hush.theme.font_size - 1.0),
+                run: |glyph, ctx| glyph.set_font_size(ctx, glyph.theme.font_size - 1.0),
             },
             CommandDef {
                 label: "Find in file",
                 shortcut: "Ctrl+F",
-                run: |hush, _ctx| {
-                    hush.switcher.open = false;
-                    hush.search.open_find();
+                run: |glyph, _ctx| {
+                    glyph.switcher.open = false;
+                    glyph.search.open_find();
                 },
             },
             CommandDef {
                 label: "Replace",
                 shortcut: "Ctrl+H",
-                run: |hush, _ctx| {
-                    hush.switcher.open = false;
-                    hush.search.open_replace();
+                run: |glyph, _ctx| {
+                    glyph.switcher.open = false;
+                    glyph.search.open_replace();
                 },
             },
             CommandDef {
                 label: "Go to line",
                 shortcut: "Ctrl+G",
-                run: |hush, _ctx| {
-                    hush.switcher.open = false;
-                    hush.search.open_goto();
+                run: |glyph, _ctx| {
+                    glyph.switcher.open = false;
+                    glyph.search.open_goto();
                 },
             },
             CommandDef {
                 label: "Search workspace",
                 shortcut: "Ctrl+Shift+F",
-                run: |hush, _ctx| {
-                    hush.switcher.open = false;
-                    hush.search.open_ws();
+                run: |glyph, _ctx| {
+                    glyph.switcher.open = false;
+                    glyph.search.open_ws();
                 },
             },
             CommandDef {
                 label: "Find file in workspace",
                 shortcut: "Ctrl+P",
-                run: |hush, _ctx| hush.open_switcher(),
+                run: |glyph, _ctx| glyph.open_switcher(),
             },
             CommandDef {
                 label: "Save file",
                 shortcut: "Ctrl+S",
-                run: |hush, _ctx| hush.save(),
+                run: |glyph, _ctx| glyph.save(),
             },
             CommandDef {
-                label: "Open file…",
+                label: "Open fileâ€¦",
                 shortcut: "Ctrl+O",
-                run: |hush, _ctx| hush.open_browser(false),
+                run: |glyph, _ctx| glyph.open_browser(false),
             },
             CommandDef {
-                label: "Open workspace…",
+                label: "Open workspaceâ€¦",
                 shortcut: "Ctrl+Shift+O",
-                run: |hush, _ctx| hush.open_browser(true),
+                run: |glyph, _ctx| glyph.open_browser(true),
             },
             CommandDef {
                 label: "Reveal in File Pilot",
                 shortcut: "",
-                run: |hush, _ctx| hush.reveal_in_file_pilot(),
+                run: |glyph, _ctx| glyph.reveal_in_file_pilot(),
             },
         ]
     })
@@ -348,7 +348,7 @@ fn faded_backdrop(_theme: &Theme, base_alpha: f32, t: f32) -> Color32 {
     Color32::from_black_alpha((base_alpha * t) as u8)
 }
 
-pub struct Hush {
+pub struct Glyph {
     theme: Theme,
     buffer: Buffer,
     editor: EditorState,
@@ -365,17 +365,17 @@ pub struct Hush {
     browser: BrowserState,
     save_as: SaveAsState,
     file_pilot: Option<String>,
-    /// Search results cached per query — recomputing the fuzzy rank over the
+    /// Search results cached per query â€” recomputing the fuzzy rank over the
     /// whole file index every frame was making overlays jank on big projects.
     switcher_cache: Option<(String, Vec<FileMatch>)>,
     palette_cache: Option<(String, Vec<PaletteEntry>)>,
     find_cache: Option<(String, Vec<Match>)>,
-    /// Test override for where settings/recent live (None → user config dir).
+    /// Test override for where settings/recent live (None â†’ user config dir).
     settings_dir: Option<PathBuf>,
     error: Option<String>,
 }
 
-impl Hush {
+impl Glyph {
     pub fn new(cc: &eframe::CreationContext<'_>, path: Option<PathBuf>) -> Self {
         Self::new_with_config(cc, path, None)
     }
@@ -385,9 +385,12 @@ impl Hush {
         path: Option<PathBuf>,
         settings_dir: Option<PathBuf>,
     ) -> Self {
+        #[cfg(not(test))]
+        migrate_old_config(settings_dir.as_deref());
         let settings = load_settings(settings_dir.as_deref());
         let mut theme = match ThemeName::parse(&settings.theme) {
             Some(ThemeName::Light) => Theme::light(settings.font_size),
+            Some(ThemeName::Everforest) => Theme::everforest(settings.font_size),
             _ => Theme::dark(settings.font_size),
         };
         theme = theme.with_font_size(settings.font_size);
@@ -433,7 +436,7 @@ impl Hush {
         if let Some(path) = initial_path {
             app.record_open(&path);
         } else {
-            // No CLI argument: restore the last session — workspace, file
+            // No CLI argument: restore the last session â€” workspace, file
             // and caret. Silent: no dialogs, no switcher popping up.
             let session = load_session(settings_dir.as_deref());
             if let Some(workspace) = session.workspace.clone() {
@@ -466,9 +469,10 @@ impl Hush {
         let font_size = self.theme.font_size;
         self.theme = match self.theme.name {
             ThemeName::Dark => Theme::light(font_size),
-            ThemeName::Light => Theme::dark(font_size),
+            ThemeName::Light => Theme::everforest(font_size),
+            ThemeName::Everforest => Theme::dark(font_size),
         };
-        // Fonts don't change with the mood — colors only. Re-running
+        // Fonts don't change with the mood â€” colors only. Re-running
         // set_fonts would rebuild the atlas under live galleys.
         self.theme.install_colors(ctx);
         // Cached galleys bake in old colors; re-lay-out every visible line.
@@ -505,7 +509,7 @@ impl Hush {
             if self.buffer.path() == Some(path.as_path()) {
                 return;
             }
-            self.error = Some("Unsaved changes — save with Ctrl+S before switching files".into());
+            self.error = Some("Unsaved changes â€” save with Ctrl+S before switching files".into());
             return;
         }
         match Buffer::open(&path) {
@@ -561,7 +565,7 @@ impl Hush {
         let mut dirs: Vec<BrowseEntry> = Vec::new();
         let mut files: Vec<BrowseEntry> = Vec::new();
 
-        // Quick jump home — always available (except when already there).
+        // Quick jump home â€” always available (except when already there).
         if let Some(home) = dirs::home_dir() {
             if home != self.browser.dir {
                 dirs.push(BrowseEntry {
@@ -647,7 +651,7 @@ impl Hush {
         out
     }
 
-    /// An existing directory spelled out in the filter (`C:\…`, `~\…`, `~`).
+    /// An existing directory spelled out in the filter (`C:\â€¦`, `~\â€¦`, `~`).
     fn browser_path_target(&self) -> Option<PathBuf> {
         let raw = self.browser.filter.trim();
         if raw.is_empty() {
@@ -723,7 +727,7 @@ impl Hush {
             return None;
         };
 
-        // → always steps into a directory.
+        // â†’ always steps into a directory.
         if right && chosen.is_dir {
             self.browser.dir = chosen.path.clone();
             self.browser.filter.clear();
@@ -786,7 +790,7 @@ impl Hush {
             .stroke(Stroke::new(1.0, self.theme.hairline))
             .corner_radius(8)
             .inner_margin(Margin::same(16));
-        centered_modal("hush-browser", 1.0)
+        centered_modal("glyph-browser", 1.0)
             .backdrop_color(faded_backdrop(&self.theme, 150.0, 1.0))
             .frame(frame)
             .show(ctx, |ui| {
@@ -802,9 +806,9 @@ impl Hush {
                 Self::labeled_input(
                     ui,
                     &self.theme,
-                    "hush-browser-filter",
+                    "glyph-browser-filter",
                     &mut self.browser.filter,
-                    "Filter…",
+                    "Filterâ€¦",
                     focus,
                 );
                 ui.add_space(8.0);
@@ -839,9 +843,9 @@ impl Hush {
                 }
                 ui.add_space(8.0);
                 let footer = if self.browser.workspace_mode {
-                    "↑↓ select   → enter dir   ↵ open/set   ⌃↵ set this dir   esc close"
+                    "â†‘â†“ select   â†’ enter dir   â†µ open/set   âŒƒâ†µ set this dir   esc close"
                 } else {
-                    "↑↓ select   → enter dir   ↵ open    esc close"
+                    "â†‘â†“ select   â†’ enter dir   â†µ open    esc close"
                 };
                 ui.label(egui::RichText::new(footer).small().color(self.theme.muted));
             });
@@ -891,7 +895,7 @@ impl Hush {
     }
 
     /// Combined command + file entries for the current palette query.
-    /// Cached per query — see `search_matches`.
+    /// Cached per query â€” see `search_matches`.
     fn palette_entries(&mut self) -> Vec<PaletteEntry> {
         let q = self.palette.query.trim().to_string();
         if let Some((cached_q, cached)) = &self.palette_cache {
@@ -904,7 +908,7 @@ impl Hush {
             .iter()
             .enumerate()
             .filter_map(|(index, command)| {
-                hush_core::workspace::fuzzy_score(command.label, &q)
+                glyph_core::workspace::fuzzy_score(command.label, &q)
                     .map(|score| PaletteEntry::Command { index, score })
             })
             .collect();
@@ -1002,7 +1006,7 @@ impl Hush {
             .stroke(Stroke::new(1.0, self.theme.hairline))
             .corner_radius(8)
             .inner_margin(Margin::same(16));
-        centered_modal("hush-palette", t)
+        centered_modal("glyph-palette", t)
             .backdrop_color(faded_backdrop(&self.theme, 150.0, t))
             .frame(frame)
             .show(ctx, |ui| {
@@ -1016,9 +1020,9 @@ impl Hush {
                 Self::labeled_input(
                     ui,
                     &self.theme,
-                    "hush-palette-query",
+                    "glyph-palette-query",
                     &mut self.palette.query,
-                    "Type a command or file name…",
+                    "Type a command or file nameâ€¦",
                     focus,
                 );
                 ui.add_space(8.0);
@@ -1067,7 +1071,7 @@ impl Hush {
                 }
                 ui.add_space(8.0);
                 ui.label(
-                    egui::RichText::new("↑↓ select   ↵ run    esc close")
+                    egui::RichText::new("â†‘â†“ select   â†µ run    esc close")
                         .small()
                         .color(self.theme.muted),
                 );
@@ -1083,7 +1087,7 @@ impl Hush {
     /// Execute the currently selected palette entry (Enter or click).
     fn run_selected_palette_entry(&mut self, ctx: &egui::Context) {
         enum PaletteAction {
-            Run(fn(&mut Hush, &egui::Context)),
+            Run(fn(&mut Glyph, &egui::Context)),
             Open(PathBuf),
         }
         let entries = self.palette_entries();
@@ -1192,7 +1196,7 @@ impl Hush {
         self.last_edit = Some(Instant::now());
         self.search.close_all();
         self.switcher.open = false;
-        self.error = Some(format!("Replaced {count} occurrence(s) — Ctrl+Z undoes"));
+        self.error = Some(format!("Replaced {count} occurrence(s) â€” Ctrl+Z undoes"));
     }
 
     fn parse_goto(&self) -> Option<(usize, usize)> {
@@ -1238,7 +1242,7 @@ impl Hush {
                     let raw = text.lines().nth(m.line).unwrap_or("");
                     let trimmed = raw.trim();
                     if trimmed.chars().count() > 120 {
-                        format!("{}…", trimmed.chars().take(119).collect::<String>())
+                        format!("{}â€¦", trimmed.chars().take(119).collect::<String>())
                     } else {
                         trimmed.to_string()
                     }
@@ -1260,7 +1264,7 @@ impl Hush {
 
     fn update_search(&mut self, ui: &mut egui::Ui) -> SearchAction {
         // Live follow: as the query changes, jump to (and select) its first
-        // match so the view scrolls there immediately — Enter is only needed
+        // match so the view scrolls there immediately â€” Enter is only needed
         // to cycle onward.
         if (self.search.find_open || self.search.replace_open)
             && self.search.followed_query != self.search.query
@@ -1443,7 +1447,7 @@ impl Hush {
             .stroke(Stroke::new(1.0, self.theme.hairline))
             .corner_radius(8)
             .inner_margin(Margin::same(16));
-        top_right_modal("hush-find", self.search.anim_t())
+        top_right_modal("glyph-find", self.search.anim_t())
             .backdrop_color(faded_backdrop(&self.theme, 120.0, self.search.anim_t()))
             .frame(frame)
             .show(ctx, |ui| {
@@ -1451,14 +1455,14 @@ impl Hush {
                 Self::labeled_input(
                     ui,
                     &self.theme,
-                    "hush-find-query",
+                    "glyph-find-query",
                     &mut self.search.query,
-                    "Search in file…",
+                    "Search in fileâ€¦",
                     focus,
                 );
                 ui.add_space(8.0);
                 ui.label(
-                    egui::RichText::new("↵ / ⇧↵ next / previous    esc close")
+                    egui::RichText::new("â†µ / â‡§â†µ next / previous    esc close")
                         .small()
                         .color(self.theme.muted),
                 );
@@ -1482,7 +1486,7 @@ impl Hush {
             .stroke(Stroke::new(1.0, self.theme.hairline))
             .corner_radius(8)
             .inner_margin(Margin::same(16));
-        top_right_modal("hush-replace", self.search.anim_t())
+        top_right_modal("glyph-replace", self.search.anim_t())
             .backdrop_color(faded_backdrop(&self.theme, 120.0, self.search.anim_t()))
             .frame(frame)
             .show(ctx, |ui| {
@@ -1490,18 +1494,18 @@ impl Hush {
                 Self::labeled_input(
                     ui,
                     &self.theme,
-                    "hush-replace-query",
+                    "glyph-replace-query",
                     &mut self.search.query,
-                    "Search…",
+                    "Searchâ€¦",
                     focus,
                 );
                 ui.add_space(4.0);
                 Self::labeled_input(
                     ui,
                     &self.theme,
-                    "hush-replace-with",
+                    "glyph-replace-with",
                     &mut self.search.replacement,
-                    "Replace with… (empty deletes)",
+                    "Replace withâ€¦ (empty deletes)",
                     false,
                 );
                 ui.add_space(8.0);
@@ -1515,7 +1519,7 @@ impl Hush {
                 });
                 ui.add_space(4.0);
                 ui.label(
-                    egui::RichText::new("⌃↵ replace next   ⌃⇧↵ replace all   esc close")
+                    egui::RichText::new("âŒƒâ†µ replace next   âŒƒâ‡§â†µ replace all   esc close")
                         .small()
                         .color(self.theme.muted),
                 );
@@ -1531,7 +1535,7 @@ impl Hush {
             .stroke(Stroke::new(1.0, self.theme.hairline))
             .corner_radius(8)
             .inner_margin(Margin::same(16));
-        top_right_modal("hush-goto", self.search.anim_t())
+        top_right_modal("glyph-goto", self.search.anim_t())
             .backdrop_color(faded_backdrop(&self.theme, 120.0, self.search.anim_t()))
             .frame(frame)
             .show(ctx, |ui| {
@@ -1539,14 +1543,14 @@ impl Hush {
                 Self::labeled_input(
                     ui,
                     &self.theme,
-                    "hush-goto-input",
+                    "glyph-goto-input",
                     &mut self.search.goto_text,
                     "Line number, or line:col (e.g. 42:8)",
                     focus,
                 );
                 ui.add_space(8.0);
                 ui.label(
-                    egui::RichText::new("↵ go    esc close")
+                    egui::RichText::new("â†µ go    esc close")
                         .small()
                         .color(self.theme.muted),
                 );
@@ -1568,7 +1572,7 @@ impl Hush {
             .stroke(Stroke::new(1.0, self.theme.hairline))
             .corner_radius(8)
             .inner_margin(Margin::same(16));
-        centered_modal("hush-ws-search", self.search.anim_t())
+        centered_modal("glyph-ws-search", self.search.anim_t())
             .backdrop_color(faded_backdrop(&self.theme, 150.0, self.search.anim_t()))
             .frame(frame)
             .show(ctx, |ui| {
@@ -1582,9 +1586,9 @@ impl Hush {
                 Self::labeled_input(
                     ui,
                     &self.theme,
-                    "hush-ws-query",
+                    "glyph-ws-query",
                     &mut self.search.ws_query,
-                    "Search all files…",
+                    "Search all filesâ€¦",
                     focus,
                 );
                 ui.add_space(8.0);
@@ -1624,7 +1628,7 @@ impl Hush {
                 }
                 ui.add_space(8.0);
                 ui.label(
-                    egui::RichText::new("↑↓ select   ↵ open    esc close")
+                    egui::RichText::new("â†‘â†“ select   â†µ open    esc close")
                         .small()
                         .color(self.theme.muted),
                 );
@@ -1726,22 +1730,22 @@ impl Hush {
             .stroke(Stroke::new(1.0, self.theme.hairline))
             .corner_radius(8)
             .inner_margin(Margin::same(16));
-        egui::Modal::new(egui::Id::new("hush-file-switcher"))
+        egui::Modal::new(egui::Id::new("glyph-file-switcher"))
             .backdrop_color(Color32::from_black_alpha(150))
             .frame(frame)
             .show(ctx, |ui| {
                 ui.set_width(590.0);
                 let title = match self.workspace_root.as_ref().and_then(|p| p.file_name()) {
-                    Some(ws) => format!("Find a file — {}", ws.to_string_lossy()),
+                    Some(ws) => format!("Find a file â€” {}", ws.to_string_lossy()),
                     None => "Find a file".to_string(),
                 };
                 ui.label(egui::RichText::new(title).small().color(self.theme.muted));
                 ui.add_space(8.0);
                 let response = ui.add(
                     TextEdit::singleline(&mut self.switcher.query)
-                        .id(egui::Id::new("hush-file-query"))
+                        .id(egui::Id::new("glyph-file-query"))
                         .font(self.theme.font_id())
-                        .hint_text("Type to search this workspace…")
+                        .hint_text("Type to search this workspaceâ€¦")
                         .desired_width(f32::INFINITY),
                 );
                 if self.switcher.focus_query {
@@ -1754,7 +1758,7 @@ impl Hush {
                     let message = if let Some(error) = &self.workspace_error {
                         error.as_str()
                     } else if self.workspace_root.is_some() {
-                        "Indexing workspace…"
+                        "Indexing workspaceâ€¦"
                     } else {
                         "Open a workspace with Ctrl+Shift+O"
                     };
@@ -1779,7 +1783,7 @@ impl Hush {
                 }
                 ui.add_space(8.0);
                 ui.label(
-                    egui::RichText::new("↑↓ select   ↵ open   esc close")
+                    egui::RichText::new("â†‘â†“ select   â†µ open   esc close")
                         .small()
                         .color(self.theme.muted),
                 );
@@ -1854,7 +1858,7 @@ impl Hush {
             .stroke(Stroke::new(1.0, self.theme.hairline))
             .corner_radius(8)
             .inner_margin(Margin::same(16));
-        top_right_modal("hush-save-as", 1.0)
+        top_right_modal("glyph-save-as", 1.0)
             .backdrop_color(faded_backdrop(&self.theme, 120.0, 1.0))
             .frame(frame)
             .show(ctx, |ui| {
@@ -1862,14 +1866,14 @@ impl Hush {
                 Self::labeled_input(
                     ui,
                     &self.theme,
-                    "hush-save-as-path",
+                    "glyph-save-as-path",
                     &mut self.save_as.path,
-                    "Full file path…",
+                    "Full file pathâ€¦",
                     focus,
                 );
                 ui.add_space(8.0);
                 ui.label(
-                    egui::RichText::new("↵ save    esc close")
+                    egui::RichText::new("â†µ save    esc close")
                         .small()
                         .color(self.theme.muted),
                 );
@@ -1881,7 +1885,7 @@ impl Hush {
     fn reveal_in_file_pilot(&mut self) {
         let dir = self.browse_root();
         let Some(exe) = self.file_pilot_exe() else {
-            self.error = Some("File Pilot not found — set file_pilot in settings.json".into());
+            self.error = Some("File Pilot not found â€” set file_pilot in settings.json".into());
             return;
         };
         match std::process::Command::new(&exe).arg(&dir).spawn() {
@@ -1930,16 +1934,16 @@ impl Hush {
 
                     ui.label(muted(self.file_label()));
                     if let Some(ws) = self.workspace_root.as_ref().and_then(|p| p.file_name()) {
-                        ui.label(muted(format!("· {}", ws.to_string_lossy())));
+                        ui.label(muted(format!("Â· {}", ws.to_string_lossy())));
                     }
                     if self.buffer.dirty() {
-                        ui.label(egui::RichText::new("●").small().color(self.theme.accent));
+                        ui.label(egui::RichText::new("â—").small().color(self.theme.accent));
                     }
                     ui.label(muted(format!("Ln {}, Col {}", line + 1, col + 1)));
                     ui.label(muted(format!("{} lines", self.buffer.line_count())));
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(muted("hush 0.5.0".to_string()));
+                        ui.label(muted("glyph 0.6.0".to_string()));
                     });
                 });
             });
@@ -1947,7 +1951,7 @@ impl Hush {
 }
 
 #[cfg(test)]
-impl Hush {
+impl Glyph {
     pub(crate) fn spans(&self) -> Option<&[Span]> {
         self.highlight.spans.as_deref().map(|v| v.as_slice())
     }
@@ -2094,7 +2098,7 @@ impl Hush {
     }
 }
 
-impl eframe::App for Hush {
+impl eframe::App for Glyph {
     fn ui(&mut self, ui: &mut eframe::egui::Ui, _frame: &mut eframe::Frame) {
         // Theme & font-size controls. `+` is Shift+= on most layouts, so
         // accept both for zoom-in, and plain/shifted `-` for zoom-out.
@@ -2215,7 +2219,7 @@ impl eframe::App for Hush {
                     self.workspace = Some(index);
                     self.workspace_error = None;
                     self.switcher.selected = 0;
-                    // Fresh index — any cached file results are stale.
+                    // Fresh index â€” any cached file results are stale.
                     self.switcher_cache = None;
                     self.palette_cache = None;
                 }
@@ -2313,13 +2317,45 @@ fn unix_now() -> u64 {
         .as_secs()
 }
 
+/// One-time migration: the app used to be called "hush". If the new config
+/// dir doesn't exist but the old one does, copy the files across so theme,
+/// session and recent files survive the rename.
+#[cfg(not(test))]
+fn migrate_old_config(settings_dir: Option<&Path>) {
+    if settings_dir.is_some() {
+        return; // tests/harness manage their own dirs
+    }
+    let Some(config_dir) = dirs::config_dir() else {
+        return;
+    };
+    let new_root = config_dir.join("glyph");
+    if new_root.exists() {
+        return;
+    }
+    let old_root = config_dir.join("hush");
+    if !old_root.is_dir() {
+        return;
+    }
+    if std::fs::create_dir_all(&new_root).is_err() {
+        return;
+    }
+    if let Ok(entries) = std::fs::read_dir(&old_root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                let _ = std::fs::copy(&path, new_root.join(entry.file_name()));
+            }
+        }
+    }
+}
+
 /// Where settings.json / recent.json live: the test-provided dir, else the
 /// user's config dir. `None` config dir (e.g. portable oddities) disables
 /// persistence entirely rather than failing.
 fn config_root(settings_dir: Option<&Path>) -> Option<PathBuf> {
     settings_dir
         .map(|d| d.to_path_buf())
-        .or_else(|| dirs::config_dir().map(|d| d.join("hush")))
+        .or_else(|| dirs::config_dir().map(|d| d.join("glyph")))
 }
 
 fn load_settings(settings_dir: Option<&Path>) -> Settings {
@@ -2332,7 +2368,7 @@ fn load_settings(settings_dir: Option<&Path>) -> Settings {
     serde_json::from_slice(&bytes).unwrap_or_default()
 }
 
-fn save_settings(app: &Hush) {
+fn save_settings(app: &Glyph) {
     let Some(root) = config_root(app.settings_dir.as_deref()) else {
         return;
     };
@@ -2359,7 +2395,7 @@ fn load_session(settings_dir: Option<&Path>) -> Session {
     serde_json::from_slice(&bytes).unwrap_or_default()
 }
 
-fn save_session(app: &Hush) {
+fn save_session(app: &Glyph) {
     let Some(root) = config_root(app.settings_dir.as_deref()) else {
         return;
     };

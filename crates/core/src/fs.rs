@@ -11,7 +11,7 @@ use std::path::Path;
 pub fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let tmp = dir.join(format!(
-        ".{}.hush-tmp",
+        ".{}.glyph-tmp",
         path.file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("untitled")
@@ -33,9 +33,9 @@ mod tests {
 
     #[test]
     fn atomic_save_roundtrip() {
-        let dir = std::env::temp_dir().join("hush-test");
+        let dir = std::env::temp_dir().join("glyph-test");
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("hush_save_test.txt");
+        let path = dir.join("glyph_save_test.txt");
         save_atomic(&path, "line one\nline two\n").unwrap();
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),

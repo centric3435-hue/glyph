@@ -4,10 +4,10 @@
 //!
 //! Every bug reported in manual testing becomes a test here.
 
-use crate::app::Hush;
+use crate::app::Glyph;
 use crate::theme::ThemeName;
 use egui_kittest::Harness;
-use hush_core::highlight::Style;
+use glyph_core::highlight::Style;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -46,16 +46,16 @@ fn sample_py() -> String {
     )
 }
 
-fn harness_with(sample: &str, name: &str) -> Harness<'static, Hush> {
+fn harness_with(sample: &str, name: &str) -> Harness<'static, Glyph> {
     // Write the sample to a real temp file so language detection kicks in.
-    let dir = std::env::temp_dir().join("hush-autotest");
+    let dir = std::env::temp_dir().join("glyph-autotest");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(format!("{name}.py"));
     std::fs::write(&path, sample).unwrap();
 
     let mut harness = Harness::builder()
         .with_size(eframe::egui::vec2(900.0, 600.0))
-        .build_eframe(|cc| Hush::new(cc, Some(path)));
+        .build_eframe(|cc| Glyph::new(cc, Some(path)));
     harness.set_pixels_per_point(1.0);
     settle(&mut harness, 100); // let the first frames + highlight land
     harness
@@ -63,8 +63,8 @@ fn harness_with(sample: &str, name: &str) -> Harness<'static, Hush> {
 
 /// Like `harness_with`, but settings live in a fresh per-test directory so
 /// persistence can be asserted without touching the user's real config.
-fn harness_with_fresh_config(sample: &str, name: &str) -> (Harness<'static, Hush>, PathBuf) {
-    let dir = std::env::temp_dir().join("hush-autotest");
+fn harness_with_fresh_config(sample: &str, name: &str) -> (Harness<'static, Glyph>, PathBuf) {
+    let dir = std::env::temp_dir().join("glyph-autotest");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(format!("{name}.py"));
     std::fs::write(&path, sample).unwrap();
@@ -75,23 +75,23 @@ fn harness_with_fresh_config(sample: &str, name: &str) -> (Harness<'static, Hush
 
     let mut harness = Harness::builder()
         .with_size(eframe::egui::vec2(900.0, 600.0))
-        .build_eframe(|cc| Hush::new_with_config(cc, Some(path), Some(config.clone())));
+        .build_eframe(|cc| Glyph::new_with_config(cc, Some(path), Some(config.clone())));
     harness.set_pixels_per_point(1.0);
     settle(&mut harness, 100);
     (harness, config)
 }
 
-fn harness_for_path(path: PathBuf) -> Harness<'static, Hush> {
+fn harness_for_path(path: PathBuf) -> Harness<'static, Glyph> {
     let mut harness = Harness::builder()
         .with_size(eframe::egui::vec2(900.0, 600.0))
-        .build_eframe(|cc| Hush::new(cc, Some(path)));
+        .build_eframe(|cc| Glyph::new(cc, Some(path)));
     harness.set_pixels_per_point(1.0);
     settle(&mut harness, 100);
     harness
 }
 
 /// Run frames in near-realtime so the 150ms highlight debounce can fire.
-fn settle(h: &mut Harness<Hush>, ms: u64) {
+fn settle(h: &mut Harness<Glyph>, ms: u64) {
     let start = Instant::now();
     while start.elapsed() < Duration::from_millis(ms) {
         h.step();
@@ -99,27 +99,27 @@ fn settle(h: &mut Harness<Hush>, ms: u64) {
     }
 }
 
-fn frames(h: &mut Harness<Hush>, n: usize) {
+fn frames(h: &mut Harness<Glyph>, n: usize) {
     for _ in 0..n {
         h.step();
         std::thread::sleep(Duration::from_millis(2));
     }
 }
 
-fn save_png(h: &mut Harness<Hush>, name: &str) {
+fn save_png(h: &mut Harness<Glyph>, name: &str) {
     let img = h.render().expect("render screenshot");
     std::fs::create_dir_all(ARTIFACTS).unwrap();
     let path = PathBuf::from(ARTIFACTS).join(format!("{name}.png"));
     img.save(&path).expect("save png");
 }
 
-fn type_text(h: &Harness<Hush>, text: &str) {
+fn type_text(h: &Harness<Glyph>, text: &str) {
     for c in text.chars() {
         h.event(eframe::egui::Event::Text(c.to_string()));
     }
 }
 
-fn key(h: &Harness<Hush>, key: eframe::egui::Key, ctrl: bool, shift: bool) {
+fn key(h: &Harness<Glyph>, key: eframe::egui::Key, ctrl: bool, shift: bool) {
     let modifiers = eframe::egui::Modifiers {
         alt: false,
         ctrl,
@@ -130,7 +130,7 @@ fn key(h: &Harness<Hush>, key: eframe::egui::Key, ctrl: bool, shift: bool) {
     h.key_press_modifiers(modifiers, key);
 }
 
-fn click(h: &mut Harness<Hush>, line: usize, col: usize) {
+fn click(h: &mut Harness<Glyph>, line: usize, col: usize) {
     let pos = h
         .state()
         .click_pos(line, col)
@@ -324,7 +324,7 @@ fn typing_in_string_stays_green() {
     let sample = sample_py();
     let mut h = harness_with(&sample, "string");
 
-    // Line 11 is: `    return f"hello {name}"` — click inside the f-string.
+    // Line 11 is: `    return f"hello {name}"` â€” click inside the f-string.
     let line11 = sample.lines().nth(11).unwrap();
     let col = line11.find("hello").unwrap() + 2;
     click(&mut h, 11, col);
@@ -355,7 +355,7 @@ fn extending_number_stays_purple() {
     let sample = sample_py();
     let mut h = harness_with(&sample, "number");
 
-    // Line 7: "RATIO = 0.75" — click between the 7 and the 5 (col 11), type 7.
+    // Line 7: "RATIO = 0.75" â€” click between the 7 and the 5 (col 11), type 7.
     click(&mut h, 7, 11);
     assert_eq!(h.state().line_col(), (7, 11));
 
@@ -565,7 +565,7 @@ fn find_overlay_finds_and_cycles_matches() {
         "query input is not the editor"
     );
 
-    // "MAX" appears once (line 6, col 0). Typing alone must follow it —
+    // "MAX" appears once (line 6, col 0). Typing alone must follow it â€”
     // no Enter needed.
     frames(&mut h, 2);
     {
@@ -726,21 +726,32 @@ fn theme_toggle_flips_and_persists() {
     assert_eq!(h.state().theme_name(), ThemeName::Light);
     save_png(&mut h, "theme_light");
 
-    // Persisted immediately; a fresh app instance loads the light theme.
+    // Third mood in the cycle: Everforest.
+    key(&h, eframe::egui::Key::D, true, true);
+    settle(&mut h, 300);
+    assert_eq!(h.state().theme_name(), ThemeName::Everforest);
+    save_png(&mut h, "theme_everforest");
+
+    // Persisted immediately; a fresh app instance loads the saved theme
+    // (Everforest at this point in the cycle).
     let settings = std::fs::read_to_string(config.join("settings.json")).unwrap();
-    assert!(settings.contains("\"light\""), "settings saved: {settings}");
+    assert!(
+        settings.contains("\"everforest\""),
+        "settings saved: {settings}"
+    );
     drop(h);
-    let path = std::env::temp_dir().join("hush-autotest").join("theme.py");
+    let path = std::env::temp_dir().join("glyph-autotest").join("theme.py");
     let mut h2 = Harness::builder()
         .with_size(eframe::egui::vec2(900.0, 600.0))
-        .build_eframe(|cc| Hush::new_with_config(cc, Some(path), Some(config.clone())));
+        .build_eframe(|cc| Glyph::new_with_config(cc, Some(path), Some(config.clone())));
     h2.set_pixels_per_point(1.0);
     settle(&mut h2, 100);
-    assert_eq!(h2.state().theme_name(), ThemeName::Light);
+    assert_eq!(h2.state().theme_name(), ThemeName::Everforest);
 
     key(&h2, eframe::egui::Key::D, true, true);
-    frames(&mut h2, 2);
+    settle(&mut h2, 250);
     save_png(&mut h2, "theme_dark_again");
+    assert_eq!(h2.state().theme_name(), ThemeName::Dark, "cycle wraps");
 }
 
 #[test]
@@ -865,7 +876,7 @@ fn palette_lists_commands_and_files() {
 #[test]
 fn session_restore_reopens_file_and_caret() {
     let sample = sample_py();
-    let dir = std::env::temp_dir().join("hush-autotest");
+    let dir = std::env::temp_dir().join("glyph-autotest");
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("session_restore.py");
     std::fs::write(&file, &sample).unwrap();
@@ -877,7 +888,9 @@ fn session_restore_reopens_file_and_caret() {
     {
         let mut h = Harness::builder()
             .with_size(eframe::egui::vec2(900.0, 600.0))
-            .build_eframe(|cc| Hush::new_with_config(cc, Some(file.clone()), Some(config.clone())));
+            .build_eframe(|cc| {
+                Glyph::new_with_config(cc, Some(file.clone()), Some(config.clone()))
+            });
         h.set_pixels_per_point(1.0);
         settle(&mut h, 100);
         click(&mut h, 7, 6); // inside "RATIO = 0.75"
@@ -885,10 +898,10 @@ fn session_restore_reopens_file_and_caret() {
         h.state_mut().save_session_for_test();
     }
 
-    // Session 2: no CLI path — restore from the session file.
+    // Session 2: no CLI path â€” restore from the session file.
     let mut h2 = Harness::builder()
         .with_size(eframe::egui::vec2(900.0, 600.0))
-        .build_eframe(|cc| Hush::new_with_config(cc, None, Some(config.clone())));
+        .build_eframe(|cc| Glyph::new_with_config(cc, None, Some(config.clone())));
     h2.set_pixels_per_point(1.0);
     settle(&mut h2, 100);
 
@@ -918,7 +931,7 @@ fn session_restore_reopens_workspace_silently() {
 
     let mut h2 = Harness::builder()
         .with_size(eframe::egui::vec2(900.0, 600.0))
-        .build_eframe(|cc| Hush::new_with_config(cc, None, Some(config)));
+        .build_eframe(|cc| Glyph::new_with_config(cc, None, Some(config)));
     h2.set_pixels_per_point(1.0);
     settle(&mut h2, 200);
 
@@ -934,7 +947,7 @@ fn session_restore_reopens_workspace_silently() {
 
 #[test]
 fn giant_single_line_opens_and_jumps_to_end() {
-    let dir = std::env::temp_dir().join("hush-autotest");
+    let dir = std::env::temp_dir().join("glyph-autotest");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("giant_line.py");
     std::fs::write(&path, format!("{}\nsecond\n", "x".repeat(200_000))).unwrap();
@@ -986,7 +999,7 @@ fn browser_overlay_opens_files_without_native_dialog() {
     );
     save_png(&mut h, "browser_open_file");
 
-    // Navigation: re-open, step into `sub` with →, open inner.py.
+    // Navigation: re-open, step into `sub` with â†’, open inner.py.
     key(&h, eframe::egui::Key::O, true, false);
     frames(&mut h, 2);
     for c in "sub".chars() {
@@ -1014,7 +1027,7 @@ fn browser_workspace_mode_sets_workspace() {
     let (mut h, _config) = harness_with_fresh_config(&sample, "browser_ws");
 
     let root = tempfile::Builder::new()
-        .prefix("hushwsbrowser")
+        .prefix("glyphwsbrowser")
         .tempdir()
         .unwrap();
     std::fs::create_dir_all(root.path().join("project")).unwrap();
@@ -1028,7 +1041,7 @@ fn browser_workspace_mode_sets_workspace() {
     // into `project`.
     key(&h, eframe::egui::Key::Backspace, false, false);
     frames(&mut h, 2);
-    for c in "hushwsbrowser".chars() {
+    for c in "glyphwsbrowser".chars() {
         h.event(eframe::egui::Event::Text(c.to_string()));
         h.step();
     }
@@ -1051,7 +1064,7 @@ fn browser_workspace_mode_sets_workspace() {
 #[test]
 fn save_as_overlay_writes_the_typed_path() {
     let sample = sample_py();
-    let dir = std::env::temp_dir().join("hush-autotest");
+    let dir = std::env::temp_dir().join("glyph-autotest");
     std::fs::create_dir_all(&dir).unwrap();
     let config = dir.join("saveas-config");
     let _ = std::fs::remove_dir_all(&config);
@@ -1059,11 +1072,11 @@ fn save_as_overlay_writes_the_typed_path() {
 
     let mut h = Harness::builder()
         .with_size(eframe::egui::vec2(900.0, 600.0))
-        .build_eframe(|cc| Hush::new_with_config(cc, None, Some(config.clone())));
+        .build_eframe(|cc| Glyph::new_with_config(cc, None, Some(config.clone())));
     h.set_pixels_per_point(1.0);
     settle(&mut h, 100);
 
-    type_text(&h, "hello hush");
+    type_text(&h, "hello glyph");
     h.step();
     key(&h, eframe::egui::Key::S, true, false);
     frames(&mut h, 2);
@@ -1081,7 +1094,7 @@ fn save_as_overlay_writes_the_typed_path() {
     assert!(!h.state().save_as_open());
     assert_eq!(
         std::fs::read_to_string(&target).unwrap(),
-        "hello hush",
+        "hello glyph",
         "save-as wrote the buffer to the typed path"
     );
     save_png(&mut h, "save_as");
@@ -1095,7 +1108,7 @@ fn reveal_in_file_pilot_reports_missing_exe_quietly() {
     h.state_mut().run_reveal_command();
     frames(&mut h, 2);
     // In tests File Pilot auto-detection is disabled and no override is set,
-    // so the command must degrade to a message — never a native dialog.
+    // so the command must degrade to a message â€” never a native dialog.
     let _ = h.state().error_text();
     save_png(&mut h, "filepilot_reveal");
 }
@@ -1106,7 +1119,7 @@ fn browser_accepts_typed_paths() {
     let (mut h, _config) = harness_with_fresh_config(&sample, "browser_path");
 
     let root = tempfile::Builder::new()
-        .prefix("hushpath")
+        .prefix("glyphpath")
         .tempdir()
         .unwrap();
 
@@ -1135,7 +1148,7 @@ fn browser_typed_path_navigates_in_file_mode() {
     let (mut h, _config) = harness_with_fresh_config(&sample, "browser_nav");
 
     let root = tempfile::Builder::new()
-        .prefix("hushnav")
+        .prefix("glyphnav")
         .tempdir()
         .unwrap();
     std::fs::write(root.path().join("target.py"), "x = 1\n").unwrap();

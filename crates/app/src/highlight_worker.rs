@@ -4,7 +4,7 @@
 //! latest, highlights it, and sends (rev, spans) back. Results for stale
 //! revisions are dropped, so a burst of typing never queues work.
 
-use hush_core::highlight::{self, Lang, Span};
+use glyph_core::highlight::{self, Lang, Span};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
@@ -29,7 +29,7 @@ impl HighlightHandle {
         let (resp_tx, rx) = channel();
 
         std::thread::Builder::new()
-            .name("hush-highlight".into())
+            .name("glyph-highlight".into())
             .spawn(move || {
                 let mut engine = highlight::HighlightEngine::new();
                 while let Ok((rev, lang, text)) = work_rx.recv() {
@@ -95,7 +95,7 @@ impl HighlightHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hush_core::highlight::Style;
+    use glyph_core::highlight::Style;
 
     #[test]
     fn request_keeps_current_spans_visible() {

@@ -1,4 +1,4 @@
-//! hush-core: pure editor logic, no GUI. Fully unit-testable.
+//! glyph-core: pure editor logic, no GUI. Fully unit-testable.
 
 pub mod buffer;
 pub mod cursor;

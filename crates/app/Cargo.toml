@@ -1,5 +1,5 @@
 [package]
-name = "hush-app"
+name = "glyph-app"
 version.workspace = true
 edition.workspace = true
 
@@ -7,7 +7,7 @@ edition.workspace = true
 dirs = "7.0.0"
 eframe = "0.37.0"
 egui_kittest = { version = "0.37.0", features = ["eframe", "wgpu"] }
-hush-core = { path = "../core" }
+glyph-core = { path = "../core" }
 image = "0.25.10"
 rfd = "0.18.0"
 serde = { version = "1.0.229", features = ["derive"] }
