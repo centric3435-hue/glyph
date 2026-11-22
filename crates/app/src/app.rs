@@ -206,6 +206,26 @@ struct SaveAsState {
     focus: bool,
 }
 
+/// Ctrl+P entries: folders (drill in) and files (open).
+#[derive(Clone, Debug)]
+enum SwitchEntry {
+    Dir {
+        display: String,
+        path: PathBuf,
+        score: i64,
+    },
+    File(FileMatch),
+}
+
+impl SwitchEntry {
+    fn display(&self) -> &str {
+        match self {
+            SwitchEntry::Dir { display, .. } => display,
+            SwitchEntry::File(f) => &f.display,
+        }
+    }
+}
+
 /// Ctrl+Shift+P: commands and files in one box.
 #[derive(Default)]
 struct PaletteState {
@@ -428,22 +448,31 @@ fn file_row_text(
 }
 
 /// A selectable, single-line, truncated row with an accent pill when
-/// selected. `egui::Label::truncate` guarantees no wrapping regardless of
-/// font size; the pill is painted underneath first.
+/// selected. `width` caps the row (None = all available); `egui::Label`'s
+/// truncate guarantees no wrapping at any font size.
 fn selectable_row(
     ui: &mut egui::Ui,
     job: egui::text::LayoutJob,
     selected: bool,
     accent_soft: Color32,
+    width: Option<f32>,
 ) -> egui::Response {
     let row_h = ui.spacing().interact_size.y.max(22.0);
+    let w = width.unwrap_or_else(|| ui.available_width());
     let start = ui.next_widget_position();
-    let full = egui::Rect::from_min_size(start, egui::vec2(ui.available_width(), row_h));
+    let full = egui::Rect::from_min_size(start, egui::vec2(w, row_h));
     if selected {
         ui.painter()
             .rect_filled(full.shrink2(egui::vec2(0.0, 2.0)), 6.0, accent_soft);
     }
-    ui.add(egui::Label::new(job).truncate().sense(egui::Sense::click()))
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, row_h), egui::Sense::hover());
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(egui::vec2(8.0, 0.0)))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        |ui| ui.add(egui::Label::new(job).truncate().sense(egui::Sense::click())),
+    )
+    .inner
 }
 
 /// The selection pill color used by list rows (soft accent).
@@ -493,7 +522,7 @@ pub struct Glyph {
     file_pilot: Option<String>,
     /// Search results cached per query — recomputing the fuzzy rank over the
     /// whole file index every frame was making overlays jank on big projects.
-    switcher_cache: Option<(String, Vec<FileMatch>)>,
+    switcher_cache: Option<(String, Vec<SwitchEntry>)>,
     palette_cache: Option<(String, Vec<PaletteEntry>)>,
     find_cache: Option<(String, Vec<Match>)>,
     /// Test override for where settings/recent live (None → user config dir).
@@ -1193,6 +1222,7 @@ impl Glyph {
                     );
                 } else {
                     let accent_soft = row_accent(&self.theme);
+                    let small_font = egui::FontId::monospace(12.0);
                     egui::ScrollArea::vertical()
                         .max_height(420.0)
                         .show(ui, |ui| {
@@ -1200,23 +1230,23 @@ impl Glyph {
                                 let selected = index == self.palette.selected;
                                 let mut row_clicked = false;
                                 ui.horizontal(|ui| {
-                                    // Hint first so the row label truncates
-                                    // against the remaining width.
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.label(
-                                                egui::RichText::new(entry.hint())
-                                                    .small()
-                                                    .color(self.theme.muted),
-                                            );
-                                        },
-                                    );
+                                    // Reserve the hint's width; the label gets
+                                    // everything else and truncates to fit.
+                                    let hint_text = entry.hint();
+                                    let hint_w = ui
+                                        .fonts_mut(|f| {
+                                            f.layout_no_wrap(
+                                                hint_text.to_string(),
+                                                small_font.clone(),
+                                                self.theme.muted,
+                                            )
+                                        })
+                                        .size()
+                                        .x;
                                     let char_w =
                                         ui.fonts_mut(|f| f.glyph_width(&self.theme.font_id(), 'M'));
-                                    let budget = ((ui.available_width() / char_w).floor() as usize)
-                                        .saturating_sub(2)
-                                        .max(12);
+                                    let avail = (ui.available_width() - hint_w - 18.0).max(60.0);
+                                    let budget = ((avail / char_w).floor() as usize).max(12);
                                     let job = match entry {
                                         PaletteEntry::Command { .. } => {
                                             let mut job = egui::text::LayoutJob::default();
@@ -1237,10 +1267,21 @@ impl Glyph {
                                             budget,
                                         ),
                                     };
-                                    let response = selectable_row(ui, job, selected, accent_soft);
+                                    let response =
+                                        selectable_row(ui, job, selected, accent_soft, Some(avail));
                                     if response.clicked() {
                                         row_clicked = true;
                                     }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new(hint_text)
+                                                    .small()
+                                                    .color(self.theme.muted),
+                                            );
+                                        },
+                                    );
                                 });
                                 if row_clicked {
                                     clicked = Some(index);
@@ -1816,22 +1857,57 @@ impl Glyph {
         persist_recent_in(self.settings_dir.as_deref(), &self.recent);
     }
 
-    /// Switcher results, cached per query so typing costs one search per
-    /// keystroke instead of one per frame.
-    fn search_matches(&mut self) -> Vec<FileMatch> {
+    /// Switcher entries, cached per query. Empty query = the workspace's
+    /// top-level folders plus recently opened files; a query matches both
+    /// folders and files so you can drill down a tree with the keyboard.
+    fn switch_entries(&mut self) -> Vec<SwitchEntry> {
         let query = self.switcher.query.clone();
         if let Some((cached_q, cached)) = &self.switcher_cache {
             if *cached_q == query {
                 return cached.clone();
             }
         }
-        let hits = self
-            .workspace
-            .as_ref()
-            .map(|index| index.search(&query, &self.recent, unix_now(), SWITCHER_LIMIT))
-            .unwrap_or_default();
-        self.switcher_cache = Some((query, hits.clone()));
-        hits
+
+        let mut entries: Vec<SwitchEntry> = Vec::new();
+        if let Some(index) = self.workspace.as_ref() {
+            let trimmed = query.trim();
+            if trimmed.is_empty() {
+                for dir in index.search_dirs("", 8) {
+                    entries.push(SwitchEntry::Dir {
+                        display: dir.display,
+                        path: dir.path,
+                        score: 0,
+                    });
+                }
+                // Recent files first, then nothing else: a focused landing view.
+                for recent in &self.recent {
+                    if entries.len() >= SWITCHER_LIMIT {
+                        break;
+                    }
+                    if let Some(file) = index.files().iter().find(|f| f.path == recent.path) {
+                        entries.push(SwitchEntry::File(FileMatch {
+                            path: file.path.clone(),
+                            display: file.display.clone(),
+                            score: 0,
+                        }));
+                    }
+                }
+            } else {
+                for dir in index.search_dirs(trimmed, 6) {
+                    entries.push(SwitchEntry::Dir {
+                        display: dir.display,
+                        path: dir.path,
+                        score: dir.score,
+                    });
+                }
+                for file in index.search(trimmed, &self.recent, unix_now(), SWITCHER_LIMIT) {
+                    entries.push(SwitchEntry::File(file));
+                }
+                entries.truncate(SWITCHER_LIMIT);
+            }
+        }
+        self.switcher_cache = Some((query, entries.clone()));
+        entries
     }
 
     fn update_switcher_keys(&mut self, ui: &mut egui::Ui) -> Option<PathBuf> {
@@ -1861,15 +1937,24 @@ impl Glyph {
             i.consume_key(modifiers, Key::Enter)
         });
 
-        let matches = self.search_matches();
-        if down && !matches.is_empty() {
-            self.switcher.selected = (self.switcher.selected + 1).min(matches.len() - 1);
+        let entries = self.switch_entries();
+        if down && !entries.is_empty() {
+            self.switcher.selected = (self.switcher.selected + 1).min(entries.len() - 1);
         } else if up {
             self.switcher.selected = self.switcher.selected.saturating_sub(1);
         }
         if enter {
-            if let Some(file) = matches.get(self.switcher.selected) {
-                return Some(file.path.clone());
+            match entries.get(self.switcher.selected) {
+                Some(SwitchEntry::Dir { display, .. }) => {
+                    // Drill in: the folder becomes the query prefix.
+                    self.switcher.query = display.clone();
+                    self.switcher.selected = 0;
+                    self.switcher_cache = None;
+                }
+                Some(SwitchEntry::File(file)) => {
+                    return Some(file.path.clone());
+                }
+                None => {}
             }
         }
         None
@@ -1880,14 +1965,15 @@ impl Glyph {
         if !self.switcher.open {
             return None;
         }
-        let matches = self.search_matches();
-        if matches.is_empty() {
-            self.switcher.selected = 0;
+        let entries = self.switch_entries();
+        self.switcher.selected = if entries.is_empty() {
+            0
         } else {
-            self.switcher.selected = self.switcher.selected.min(matches.len() - 1);
-        }
+            self.switcher.selected.min(entries.len() - 1)
+        };
 
         let mut chosen = None;
+        let mut drill: Option<String> = None;
         let frame = self.theme.modal_frame();
         egui::Modal::new(egui::Id::new("glyph-file-switcher"))
             .backdrop_color(Color32::from_black_alpha(150))
@@ -1904,7 +1990,7 @@ impl Glyph {
                     TextEdit::singleline(&mut self.switcher.query)
                         .id(egui::Id::new("glyph-file-query"))
                         .font(self.theme.font_id())
-                        .hint_text("Type to search this workspace…")
+                        .hint_text("Type to search folders and files…")
                         .desired_width(f32::INFINITY),
                 );
                 if self.switcher.focus_query {
@@ -1922,34 +2008,61 @@ impl Glyph {
                         "Open a workspace with Ctrl+Shift+O"
                     };
                     ui.label(egui::RichText::new(message).color(self.theme.muted));
-                } else if matches.is_empty() {
-                    ui.label(egui::RichText::new("No matching files").color(self.theme.muted));
+                } else if entries.is_empty() {
+                    ui.label(
+                        egui::RichText::new("No matching folders or files").color(self.theme.muted),
+                    );
                 } else {
                     let accent_soft = row_accent(&self.theme);
                     let char_w = ui.fonts_mut(|f| f.glyph_width(&self.theme.font_id(), 'M'));
-                    let budget = ((ui.available_width() / char_w).floor() as usize)
-                        .saturating_sub(3)
-                        .max(16);
-                    for (index, file) in matches.iter().enumerate() {
+                    for (index, entry) in entries.iter().enumerate() {
                         let selected = index == self.switcher.selected;
-                        let response = selectable_row(
-                            ui,
-                            file_row_text(&file.display, &self.theme, selected, budget),
-                            selected,
-                            accent_soft,
-                        );
+                        let display = entry.display();
+                        let budget = ((ui.available_width() / char_w).floor() as usize)
+                            .saturating_sub(4)
+                            .max(16);
+                        let job = match entry {
+                            SwitchEntry::Dir { .. } => {
+                                let mut job = egui::text::LayoutJob::default();
+                                job.append(
+                                    &fit_head(display, budget),
+                                    0.0,
+                                    egui::text::TextFormat::simple(
+                                        self.theme.font_id(),
+                                        self.theme.accent,
+                                    ),
+                                );
+                                job
+                            }
+                            SwitchEntry::File(_) => {
+                                file_row_text(display, &self.theme, selected, budget)
+                            }
+                        };
+                        let response = selectable_row(ui, job, selected, accent_soft, None);
                         if response.clicked() {
-                            chosen = Some(file.path.clone());
+                            match entry {
+                                SwitchEntry::Dir { display, .. } => {
+                                    drill = Some(display.clone());
+                                }
+                                SwitchEntry::File(file) => {
+                                    chosen = Some(file.path.clone());
+                                }
+                            }
                         }
                     }
                 }
                 ui.add_space(8.0);
                 ui.label(
-                    egui::RichText::new("↑↓ select   ↵ open   esc close")
+                    egui::RichText::new("↑↓ select   ↵ open / enter folder   esc close")
                         .small()
                         .color(self.theme.muted),
                 );
             });
+        if let Some(dir) = drill {
+            self.switcher.query = dir;
+            self.switcher.selected = 0;
+            self.switcher_cache = None;
+        }
         chosen
     }
 
@@ -2265,9 +2378,9 @@ impl Glyph {
     }
 
     pub(crate) fn switcher_results(&mut self) -> Vec<String> {
-        self.search_matches()
+        self.switch_entries()
             .into_iter()
-            .map(|file| file.display)
+            .map(|entry| entry.display().to_string())
             .collect()
     }
 

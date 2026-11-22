@@ -1438,3 +1438,58 @@ fn switcher_path_rows_are_readable() {
     assert!(!results.is_empty(), "files indexed: {results:?}");
     save_png(&mut h, "switcher_long_paths");
 }
+
+#[test]
+fn switcher_lists_folders_and_drills_down() {
+    let sample = sample_py();
+    let (mut h, _config) = harness_with_fresh_config(&sample, "switcher_drill");
+
+    let root = tempfile::Builder::new()
+        .prefix("glyphdrill")
+        .tempdir()
+        .unwrap();
+    std::fs::create_dir_all(root.path().join("alpha")).unwrap();
+    std::fs::create_dir_all(root.path().join("beta")).unwrap();
+    std::fs::write(root.path().join("alpha/a.rs"), "fn a() {}\n").unwrap();
+    std::fs::write(root.path().join("beta/b.rs"), "fn b() {}\n").unwrap();
+    std::fs::write(root.path().join("root.rs"), "fn r() {}\n").unwrap();
+    h.state_mut()
+        .start_workspace_for_test(root.path().to_path_buf());
+    settle(&mut h, 120);
+
+    key(&h, eframe::egui::Key::P, true, false);
+    frames(&mut h, 2);
+    let results = h.state_mut().switcher_results();
+    assert!(
+        results.iter().any(|r| r == "alpha/"),
+        "folders listed: {results:?}"
+    );
+    assert!(
+        results.iter().any(|r| r == "beta/"),
+        "folders listed: {results:?}"
+    );
+    assert!(
+        !results.iter().any(|r| r == "root.rs"),
+        "empty query shows folders, not a file dump: {results:?}"
+    );
+    save_png(&mut h, "switcher_folders");
+
+    // Enter on the first folder drills into it; the list becomes its files.
+    key(&h, eframe::egui::Key::Enter, false, false);
+    frames(&mut h, 2);
+    let results = h.state_mut().switcher_results();
+    assert!(
+        results.iter().any(|r| r == "alpha/a.rs"),
+        "drilled into alpha: {results:?}"
+    );
+    assert!(h.state().switcher_open(), "drill keeps the switcher open");
+
+    // Enter opens the file.
+    key(&h, eframe::egui::Key::Enter, false, false);
+    frames(&mut h, 3);
+    assert_eq!(
+        h.state().current_path().unwrap(),
+        root.path().join("alpha/a.rs").canonicalize().unwrap()
+    );
+    save_png(&mut h, "switcher_drilled");
+}

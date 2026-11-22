@@ -24,6 +24,15 @@ pub struct FileMatch {
     pub score: i64,
 }
 
+/// A directory in the index (any ancestor of an indexed file).
+#[derive(Clone, Debug)]
+pub struct DirMatch {
+    /// Workspace-relative display path with a trailing slash.
+    pub display: String,
+    pub path: PathBuf,
+    pub score: i64,
+}
+
 /// Persistent file-open history. `last_open` is Unix seconds.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RecentEntry {
@@ -147,6 +156,55 @@ impl WorkspaceIndex {
         });
         matches.truncate(limit);
         matches
+    }
+
+    /// Directories (ancestors of indexed files) matching `query`, with a
+    /// trailing slash so rows read as folders. An empty query lists every
+    /// directory at depth 1 only — the workspace's top level.
+    pub fn search_dirs(&self, query: &str, limit: usize) -> Vec<DirMatch> {
+        let q = query.trim();
+        let q_lower: String = q.chars().flat_map(char::to_lowercase).collect();
+        let empty = q.is_empty();
+
+        let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for file in &self.files {
+            let mut start = 0usize;
+            for (i, c) in file.display.char_indices() {
+                if c == '/' {
+                    let dir = &file.display[..i];
+                    if !empty || !dir.contains('/') {
+                        seen.insert(dir.to_string());
+                    }
+                    start = i + 1;
+                }
+            }
+            let _ = start;
+        }
+
+        let root = self.root.clone();
+        let mut out: Vec<DirMatch> = seen
+            .into_iter()
+            .filter_map(|dir| {
+                let lower: Vec<char> = dir.chars().flat_map(char::to_lowercase).collect();
+                let score = if empty {
+                    0
+                } else {
+                    fuzzy_score_lower(&lower, &q_lower)?
+                };
+                Some(DirMatch {
+                    path: root.join(dir.replace('/', std::path::MAIN_SEPARATOR_STR)),
+                    display: format!("{dir}/"),
+                    score,
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| a.display.cmp(&b.display))
+        });
+        out.truncate(limit);
+        out
     }
 }
 
@@ -541,5 +599,46 @@ mod index_hygiene_tests {
             ["app/src/main.rs"],
             "only real code is indexed: {names:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod dir_tests {
+    use super::*;
+
+    fn put(root: &Path, name: &str) {
+        let path = root.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "x").unwrap();
+    }
+
+    #[test]
+    fn dirs_are_unique_and_have_trailing_slash() {
+        let temp = tempfile::tempdir().unwrap();
+        put(temp.path(), "alpha/a.rs");
+        put(temp.path(), "alpha/b.rs");
+        put(temp.path(), "beta/deep/c.rs");
+        let index = WorkspaceIndex::scan(temp.path()).unwrap();
+
+        let top = index.search_dirs("", 10);
+        let names: Vec<_> = top.iter().map(|d| d.display.as_str()).collect();
+        assert_eq!(
+            names,
+            ["alpha/", "beta/"],
+            "only depth-1 dirs for empty query"
+        );
+
+        let all = index.search_dirs("deep", 10);
+        assert_eq!(all.len(), 1, "nested dir matches by name");
+        assert_eq!(all[0].display, "beta/deep/");
+        assert!(all[0].path.is_dir());
+    }
+
+    #[test]
+    fn no_files_means_no_dirs() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join("empty")).unwrap();
+        let index = WorkspaceIndex::scan(temp.path()).unwrap();
+        assert!(index.search_dirs("", 10).is_empty());
     }
 }
