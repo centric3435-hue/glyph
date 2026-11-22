@@ -480,6 +480,58 @@ fn row_accent(theme: &Theme) -> Color32 {
     Color32::from_rgba_unmultiplied(theme.accent.r(), theme.accent.g(), theme.accent.b(), 48)
 }
 
+/// A palette row: full-width clickable row, accent pill when selected,
+/// truncated label on the left, shortcut hint right-aligned. Composed
+/// manually so the pill is always perfectly centred on its text, and the
+/// label gets an exact character budget from the remaining width.
+fn palette_row(
+    ui: &mut egui::Ui,
+    make_job: impl FnOnce(usize) -> egui::text::LayoutJob,
+    selected: bool,
+    accent_soft: Color32,
+    hint: &str,
+    theme: &Theme,
+) -> egui::Response {
+    let row_h = 26.0;
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, row_h), egui::Sense::click());
+    let painter = ui.painter();
+    if selected {
+        painter.rect_filled(rect.shrink2(egui::vec2(0.0, 2.0)), 6.0, accent_soft);
+    }
+
+    let small_font = egui::FontId::monospace(12.0);
+    let hint_galley = painter.layout_no_wrap(hint.to_string(), small_font, theme.muted);
+    let hint_w = hint_galley.size().x;
+    painter.galley(
+        egui::Pos2::new(
+            rect.max.x - 8.0 - hint_w,
+            rect.center().y - hint_galley.size().y / 2.0,
+        ),
+        hint_galley,
+        theme.muted,
+    );
+
+    let label_right = rect.max.x - hint_w - 20.0;
+    let char_w = ui.fonts_mut(|f| f.glyph_width(&theme.font_id(), 'M'));
+    let budget = (((label_right - rect.min.x - 8.0) / char_w).floor() as usize).max(12);
+    let job = make_job(budget);
+
+    let label_rect = egui::Rect::from_min_max(
+        rect.min + egui::vec2(8.0, 0.0),
+        egui::Pos2::new(label_right, rect.max.y),
+    );
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(label_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        |ui| {
+            ui.add(egui::Label::new(job).truncate());
+        },
+    );
+    response
+}
+
 /// Keep the tail (the significant end of a path), prefix with an ellipsis.
 fn fit_head(text: &str, max_chars: usize) -> String {
     let count = text.chars().count();
@@ -1227,36 +1279,24 @@ impl Glyph {
                     );
                 } else {
                     let accent_soft = row_accent(&self.theme);
-                    let small_font = egui::FontId::monospace(12.0);
                     egui::ScrollArea::vertical()
                         .max_height(420.0)
                         .show(ui, |ui| {
                             for (index, entry) in entries.iter().enumerate() {
                                 let selected = index == self.palette.selected;
-                                let mut row_clicked = false;
-                                ui.horizontal(|ui| {
-                                    // Reserve the hint's width; the label gets
-                                    // everything else and truncates to fit.
-                                    let hint_text = entry.hint();
-                                    let hint_w = ui
-                                        .fonts_mut(|f| {
-                                            f.layout_no_wrap(
-                                                hint_text.to_string(),
-                                                small_font.clone(),
-                                                self.theme.muted,
-                                            )
-                                        })
-                                        .size()
-                                        .x;
-                                    let char_w =
-                                        ui.fonts_mut(|f| f.glyph_width(&self.theme.font_id(), 'M'));
-                                    let avail = (ui.available_width() - hint_w - 18.0).max(60.0);
-                                    let budget = ((avail / char_w).floor() as usize).max(12);
-                                    let job = match entry {
-                                        PaletteEntry::Command { .. } => {
+                                let label = entry.label();
+                                let hint = entry.hint();
+                                let is_file = matches!(entry, PaletteEntry::File(_));
+                                let display = label.clone();
+                                let response = palette_row(
+                                    ui,
+                                    |budget| {
+                                        if is_file {
+                                            file_row_text(&display, &self.theme, selected, budget)
+                                        } else {
                                             let mut job = egui::text::LayoutJob::default();
                                             job.append(
-                                                &entry.label(),
+                                                &display,
                                                 0.0,
                                                 egui::text::TextFormat::simple(
                                                     self.theme.font_id(),
@@ -1265,30 +1305,13 @@ impl Glyph {
                                             );
                                             job
                                         }
-                                        PaletteEntry::File(file) => file_row_text(
-                                            &file.display,
-                                            &self.theme,
-                                            selected,
-                                            budget,
-                                        ),
-                                    };
-                                    let response =
-                                        selectable_row(ui, job, selected, accent_soft, Some(avail));
-                                    if response.clicked() {
-                                        row_clicked = true;
-                                    }
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.label(
-                                                egui::RichText::new(hint_text)
-                                                    .small()
-                                                    .color(self.theme.muted),
-                                            );
-                                        },
-                                    );
-                                });
-                                if row_clicked {
+                                    },
+                                    selected,
+                                    accent_soft,
+                                    hint,
+                                    &self.theme,
+                                );
+                                if response.clicked() {
                                     clicked = Some(index);
                                 }
                             }
