@@ -9,9 +9,10 @@ import sys
 from pathlib import Path
 
 NEEDLES = {
-    "browser footer": "\u2191\u2193 select   \u2192 enter dir   \u21b5 open/set",
+    "browser footer": "\u2190 up",
+    "dir hint": "enter dir",
     "filter hint": "Filter\u2026",
-    "status dot": "\u25cf",
+    "switcher title": "Find a file",
 }
 
 CANDIDATES = [
