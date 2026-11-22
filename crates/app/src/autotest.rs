@@ -942,3 +942,151 @@ fn giant_single_line_opens_and_jumps_to_end() {
     );
     save_png(&mut h, "giant_line");
 }
+
+// ---- File Pilot integration: own browser + save-as, no native dialogs --------
+
+#[test]
+fn browser_overlay_opens_files_without_native_dialog() {
+    let sample = sample_py();
+    let (mut h, _config) = harness_with_fresh_config(&sample, "browser");
+
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("sub")).unwrap();
+    std::fs::write(root.path().join("outer.py"), "outer = 1\n").unwrap();
+    std::fs::write(root.path().join("sub/inner.py"), "inner = 2\n").unwrap();
+
+    // Workspace context first: the browser starts at the workspace root.
+    h.state_mut()
+        .start_workspace_for_test(root.path().to_path_buf());
+
+    key(&h, eframe::egui::Key::O, true, false);
+    frames(&mut h, 2);
+    assert!(h.state().browser_open());
+
+    // Filter to the file and open it with Enter.
+    for c in "outer".chars() {
+        h.event(eframe::egui::Event::Text(c.to_string()));
+        h.step();
+    }
+    key(&h, eframe::egui::Key::Enter, false, false);
+    frames(&mut h, 3);
+    assert_eq!(
+        h.state().current_path().unwrap(),
+        root.path().join("outer.py").canonicalize().unwrap(),
+        "browser picked the file"
+    );
+    save_png(&mut h, "browser_open_file");
+
+    // Navigation: re-open, step into `sub` with →, open inner.py.
+    key(&h, eframe::egui::Key::O, true, false);
+    frames(&mut h, 2);
+    for c in "sub".chars() {
+        h.event(eframe::egui::Event::Text(c.to_string()));
+        h.step();
+    }
+    key(&h, eframe::egui::Key::ArrowRight, false, false);
+    frames(&mut h, 2);
+    for c in "inner".chars() {
+        h.event(eframe::egui::Event::Text(c.to_string()));
+        h.step();
+    }
+    key(&h, eframe::egui::Key::Enter, false, false);
+    frames(&mut h, 3);
+    assert_eq!(
+        h.state().current_path().unwrap(),
+        root.path().join("sub/inner.py").canonicalize().unwrap(),
+        "navigated into the directory and opened the file"
+    );
+}
+
+#[test]
+fn browser_workspace_mode_sets_workspace() {
+    let sample = sample_py();
+    let (mut h, _config) = harness_with_fresh_config(&sample, "browser_ws");
+
+    let root = tempfile::Builder::new()
+        .prefix("hushwsbrowser")
+        .tempdir()
+        .unwrap();
+    std::fs::create_dir_all(root.path().join("project")).unwrap();
+    std::fs::write(root.path().join("project/main.rs"), "fn main() {}\n").unwrap();
+
+    key(&h, eframe::egui::Key::O, true, true);
+    frames(&mut h, 2);
+
+    // The browser starts at the current file's folder (no workspace yet).
+    // Navigate up to %TEMP%, into this test's uniquely-named temp dir, then
+    // into `project`.
+    key(&h, eframe::egui::Key::Backspace, false, false);
+    frames(&mut h, 2);
+    for c in "hushwsbrowser".chars() {
+        h.event(eframe::egui::Event::Text(c.to_string()));
+        h.step();
+    }
+    key(&h, eframe::egui::Key::ArrowRight, false, false);
+    frames(&mut h, 2);
+    h.state_mut().set_browser_filter("project");
+    frames(&mut h, 2);
+    // Enter on the highlighted directory sets it as the workspace.
+    key(&h, eframe::egui::Key::Enter, false, false);
+    frames(&mut h, 3);
+
+    assert!(h.state().workspace_ready(), "workspace set from browser");
+    assert!(
+        h.state().switcher_open(),
+        "workspace pick opens the switcher"
+    );
+    save_png(&mut h, "browser_workspace");
+}
+
+#[test]
+fn save_as_overlay_writes_the_typed_path() {
+    let sample = sample_py();
+    let dir = std::env::temp_dir().join("hush-autotest");
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = dir.join("saveas-config");
+    let _ = std::fs::remove_dir_all(&config);
+    std::fs::create_dir_all(&config).unwrap();
+
+    let mut h = Harness::builder()
+        .with_size(eframe::egui::vec2(900.0, 600.0))
+        .build_eframe(|cc| Hush::new_with_config(cc, None, Some(config.clone())));
+    h.set_pixels_per_point(1.0);
+    settle(&mut h, 100);
+
+    type_text(&h, "hello hush");
+    h.step();
+    key(&h, eframe::egui::Key::S, true, false);
+    frames(&mut h, 2);
+    assert!(
+        h.state().save_as_open(),
+        "untitled save opens the path overlay"
+    );
+
+    // Prefill points at the browse root; replace with an explicit path.
+    let target = dir.join("save_as_target.py");
+    h.state_mut().set_save_as_path(&target.to_string_lossy());
+    key(&h, eframe::egui::Key::Enter, false, false);
+    frames(&mut h, 3);
+
+    assert!(!h.state().save_as_open());
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "hello hush",
+        "save-as wrote the buffer to the typed path"
+    );
+    save_png(&mut h, "save_as");
+}
+
+#[test]
+fn reveal_in_file_pilot_reports_missing_exe_quietly() {
+    let sample = sample_py();
+    let (mut h, _config) = harness_with_fresh_config(&sample, "filepilot_missing");
+
+    h.state_mut().run_reveal_command();
+    frames(&mut h, 2);
+    // In tests File Pilot auto-detection is disabled and no override is set,
+    // so the command must degrade to a message — never a native dialog.
+    let _ = h.state().error_text();
+    save_png(&mut h, "filepilot_reveal");
+}

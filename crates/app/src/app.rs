@@ -28,6 +28,10 @@ const OVERLAY_ANIM: f32 = 0.12; // seconds; soft fade + slide
 struct Settings {
     theme: String,
     font_size: f32,
+    /// Path to File Pilot's exe, for the "Reveal in File Pilot" command.
+    /// Empty/None → auto-detect the standard install location.
+    #[serde(default)]
+    file_pilot: Option<String>,
 }
 
 impl Default for Settings {
@@ -35,6 +39,7 @@ impl Default for Settings {
         Self {
             theme: "dark".into(),
             font_size: 14.0,
+            file_pilot: None,
         }
     }
 }
@@ -142,6 +147,34 @@ struct WsMatch {
     snippet: String,
 }
 
+/// Keyboard-driven file browser — replaces the native file dialogs.
+#[derive(Default)]
+struct BrowserState {
+    open: bool,
+    /// true → Enter on a directory sets it as the workspace.
+    workspace_mode: bool,
+    dir: PathBuf,
+    entries: Vec<BrowseEntry>,
+    selected: usize,
+    filter: String,
+    focus: bool,
+}
+
+#[derive(Clone, Debug)]
+struct BrowseEntry {
+    name: String,
+    path: PathBuf,
+    is_dir: bool,
+}
+
+/// Path-input overlay for saving untitled buffers.
+#[derive(Default)]
+struct SaveAsState {
+    open: bool,
+    path: String,
+    focus: bool,
+}
+
 /// Ctrl+Shift+P: commands and files in one box.
 #[derive(Default)]
 struct PaletteState {
@@ -219,12 +252,17 @@ fn command_list() -> Vec<CommandDef> {
         CommandDef {
             label: "Open file…",
             shortcut: "Ctrl+O",
-            run: |hush, _ctx| hush.pick_file(),
+            run: |hush, _ctx| hush.open_browser(false),
         },
         CommandDef {
             label: "Open workspace…",
             shortcut: "Ctrl+Shift+O",
-            run: |hush, _ctx| hush.pick_workspace(),
+            run: |hush, _ctx| hush.open_browser(true),
+        },
+        CommandDef {
+            label: "Reveal in File Pilot",
+            shortcut: "",
+            run: |hush, _ctx| hush.reveal_in_file_pilot(),
         },
     ]
 }
@@ -320,6 +358,9 @@ pub struct Hush {
     switcher: SwitcherState,
     search: SearchState,
     palette: PaletteState,
+    browser: BrowserState,
+    save_as: SaveAsState,
+    file_pilot: Option<String>,
     /// Test override for where settings/recent live (None → user config dir).
     settings_dir: Option<PathBuf>,
     error: Option<String>,
@@ -370,6 +411,9 @@ impl Hush {
             switcher: SwitcherState::default(),
             search: SearchState::default(),
             palette: PaletteState::default(),
+            browser: BrowserState::default(),
+            save_as: SaveAsState::default(),
+            file_pilot: settings.file_pilot.clone(),
             settings_dir: settings_dir.clone(),
             error,
         };
@@ -467,21 +511,270 @@ impl Hush {
         }
     }
 
-    fn pick_file(&mut self) {
-        if let Some(path) = rfd::FileDialog::new().pick_file() {
-            self.open_file(path);
-        }
+    /// Where file browsing starts: the workspace if set, else the current
+    /// file's folder, else home.
+    fn browse_root(&self) -> PathBuf {
+        self.workspace_root
+            .as_ref()
+            .filter(|d| d.is_dir())
+            .cloned()
+            .or_else(|| {
+                self.buffer
+                    .path()
+                    .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                    .filter(|d| d.is_dir())
+            })
+            .or_else(|| dirs::home_dir())
+            .unwrap_or_else(|| PathBuf::from("."))
     }
 
-    fn pick_workspace(&mut self) {
-        if self.buffer.dirty() {
-            self.error =
-                Some("Unsaved changes — save with Ctrl+S before switching workspace".into());
+    fn open_browser(&mut self, workspace_mode: bool) {
+        let dir = self.browse_root();
+        self.switcher.open = false;
+        self.palette.open = false;
+        self.search.close_all();
+        self.browser = BrowserState {
+            open: true,
+            workspace_mode,
+            dir,
+            entries: Vec::new(),
+            selected: 0,
+            filter: String::new(),
+            focus: true,
+        };
+        self.load_browser_entries();
+    }
+
+    fn load_browser_entries(&mut self) {
+        let mut dirs: Vec<BrowseEntry> = Vec::new();
+        let mut files: Vec<BrowseEntry> = Vec::new();
+        if let Some(parent) = self.browser.dir.parent().map(|p| p.to_path_buf()) {
+            dirs.push(BrowseEntry {
+                name: "..".into(),
+                path: parent,
+                is_dir: true,
+            });
+        }
+        if let Ok(read) = std::fs::read_dir(&self.browser.dir) {
+            for entry in read.flatten() {
+                let path = entry.path();
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                let item = BrowseEntry { name, path, is_dir };
+                if is_dir {
+                    dirs.push(item);
+                } else {
+                    files.push(item);
+                }
+            }
+        }
+        dirs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        self.browser.entries = dirs;
+        self.browser.entries.append(&mut files);
+        self.browser.selected = 0;
+    }
+
+    /// The visible (filter-applied) browser rows, owned.
+    fn browser_entries(&self) -> Vec<BrowseEntry> {
+        let filter = self.browser.filter.to_lowercase();
+        self.browser
+            .entries
+            .iter()
+            .filter(|entry| filter.is_empty() || entry.name.to_lowercase().contains(&filter))
+            .cloned()
+            .collect()
+    }
+
+    /// Browser navigation. Returns Some((path, as_workspace)) when a choice
+    /// was made.
+    fn update_browser(&mut self, ui: &mut egui::Ui) -> Option<(PathBuf, bool)> {
+        if !self.browser.open {
+            return None;
+        }
+        let entries: Vec<BrowseEntry> = self.browser_entries();
+        let count = entries.len();
+        self.browser.selected = if count == 0 {
+            0
+        } else {
+            self.browser.selected.min(count - 1)
+        };
+
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.browser.open = false;
+            return None;
+        }
+        let down = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown));
+        let up = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp));
+        let right = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight));
+        let enter = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+        let ctrl_enter = ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Enter));
+        let back = ui.input(|i| i.key_pressed(Key::Backspace));
+
+        if down && count > 0 {
+            self.browser.selected = (self.browser.selected + 1) % count;
+        }
+        if up && count > 0 {
+            self.browser.selected = (self.browser.selected + count - 1) % count;
+        }
+
+        // Backspace navigates up only when the filter is empty (otherwise
+        // it's text editing).
+        if back && self.browser.filter.is_empty() {
+            if let Some(parent) = self.browser.dir.parent().map(|p| p.to_path_buf()) {
+                if parent != self.browser.dir {
+                    self.browser.dir = parent;
+                    self.browser.filter.clear();
+                    self.load_browser_entries();
+                }
+            }
+            return None;
+        }
+
+        let chosen = entries.get(self.browser.selected).cloned();
+        let Some(chosen) = chosen else {
+            return None;
+        };
+
+        // → always steps into a directory.
+        if right && chosen.is_dir {
+            self.browser.dir = chosen.path.clone();
+            self.browser.filter.clear();
+            self.load_browser_entries();
+            return None;
+        }
+
+        if enter {
+            if self.browser.workspace_mode && chosen.is_dir && chosen.name != ".." {
+                let dir = chosen.path.clone();
+                self.browser.open = false;
+                self.set_workspace(dir);
+                self.open_switcher();
+                return None;
+            }
+            if chosen.is_dir {
+                self.browser.dir = chosen.path.clone();
+                self.browser.filter.clear();
+                self.load_browser_entries();
+                return None;
+            }
+            let path = chosen.path.clone();
+            self.browser.open = false;
+            return Some((path, false));
+        }
+
+        // Ctrl+Enter: accept the *current* directory as the workspace.
+        if ctrl_enter && self.browser.workspace_mode {
+            let dir = self.browser.dir.clone();
+            self.browser.open = false;
+            self.set_workspace(dir);
+            self.open_switcher();
+        }
+        None
+    }
+
+    #[allow(deprecated)]
+    fn show_browser(&mut self, ctx: &egui::Context) {
+        if !self.browser.open {
             return;
         }
-        if let Some(root) = rfd::FileDialog::new().pick_folder() {
-            self.set_workspace(root);
-            self.open_switcher();
+        let entries: Vec<BrowseEntry> = self.browser_entries();
+        self.browser.selected = if entries.is_empty() {
+            0
+        } else {
+            self.browser.selected.min(entries.len() - 1)
+        };
+        let focus = self.browser.focus;
+        self.browser.focus = false;
+        let title = if self.browser.workspace_mode {
+            "Open workspace"
+        } else {
+            "Open file"
+        };
+        let dir_display = self.browser.dir.display().to_string();
+        let mut clicked: Option<usize> = None;
+
+        let frame = Frame::NONE
+            .fill(self.theme.bg)
+            .stroke(Stroke::new(1.0, self.theme.hairline))
+            .corner_radius(8)
+            .inner_margin(Margin::same(16));
+        centered_modal("hush-browser", 1.0)
+            .backdrop_color(faded_backdrop(&self.theme, 150.0, 1.0))
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_width(620.0);
+                ui.label(egui::RichText::new(title).small().color(self.theme.muted));
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new(&dir_display)
+                        .small()
+                        .color(self.theme.muted),
+                );
+                ui.add_space(8.0);
+                Self::labeled_input(
+                    ui,
+                    &self.theme,
+                    "hush-browser-filter",
+                    &mut self.browser.filter,
+                    "Filter…",
+                    focus,
+                );
+                ui.add_space(8.0);
+                if entries.is_empty() {
+                    ui.label(egui::RichText::new("Empty").color(self.theme.muted));
+                } else {
+                    egui::ScrollArea::vertical()
+                        .max_height(420.0)
+                        .show(ui, |ui| {
+                            for (index, entry) in entries.iter().enumerate() {
+                                let selected = index == self.browser.selected;
+                                let mut name = entry.name.clone();
+                                if entry.is_dir {
+                                    name.push('/');
+                                }
+                                let color = if entry.is_dir {
+                                    self.theme.fg
+                                } else {
+                                    self.theme.muted
+                                };
+                                let response = ui.selectable_label(
+                                    selected,
+                                    egui::RichText::new(name)
+                                        .font(self.theme.font_id())
+                                        .color(if selected { self.theme.accent } else { color }),
+                                );
+                                if response.clicked() {
+                                    clicked = Some(index);
+                                }
+                            }
+                        });
+                }
+                ui.add_space(8.0);
+                let footer = if self.browser.workspace_mode {
+                    "↑↓ select   → enter dir   ↵ open/set   ⌃↵ set this dir   esc close"
+                } else {
+                    "↑↓ select   → enter dir   ↵ open    esc close"
+                };
+                ui.label(egui::RichText::new(footer).small().color(self.theme.muted));
+            });
+
+        if let Some(index) = clicked {
+            // Click = same as Enter on that row.
+            self.browser.selected = index;
+            let chosen = self.browser_entries().get(index).cloned();
+            if let Some(entry) = chosen {
+                if entry.is_dir {
+                    self.browser.dir = entry.path;
+                    self.load_browser_entries();
+                } else {
+                    let path = entry.path;
+                    self.browser.open = false;
+                    self.open_file(path);
+                }
+            }
         }
     }
 
@@ -1391,13 +1684,26 @@ impl Hush {
     }
 
     fn save(&mut self) {
-        let path = match self.buffer.path() {
-            Some(p) => Some(p.to_path_buf()),
-            None => rfd::FileDialog::new()
-                .set_file_name("untitled.txt")
-                .save_file(),
+        let Some(path) = self.buffer.path().map(|p| p.to_path_buf()) else {
+            self.open_save_as();
+            return;
         };
-        let Some(path) = path else { return };
+        self.save_to(path);
+    }
+
+    fn open_save_as(&mut self) {
+        self.switcher.open = false;
+        self.palette.open = false;
+        self.search.close_all();
+        let dir = self.browse_root();
+        self.save_as = SaveAsState {
+            open: true,
+            path: dir.join("untitled.txt").to_string_lossy().into_owned(),
+            focus: true,
+        };
+    }
+
+    fn save_to(&mut self, path: PathBuf) {
         match fs::save_atomic(&path, &self.buffer.text()) {
             Ok(()) => {
                 self.buffer.set_path(Some(path.clone()));
@@ -1411,6 +1717,97 @@ impl Hush {
                 self.error = Some(format!("couldn't save: {e}"));
             }
         }
+    }
+
+    /// Enter on the save-as overlay saves to the typed path.
+    fn update_save_as(&mut self, ui: &mut egui::Ui) {
+        if !self.save_as.open {
+            return;
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.save_as.open = false;
+            return;
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+            let path = self.save_as.path.trim().to_string();
+            self.save_as.open = false;
+            if path.is_empty() {
+                return;
+            }
+            self.save_to(PathBuf::from(path));
+        }
+    }
+
+    #[allow(deprecated)]
+    fn show_save_as(&mut self, ctx: &egui::Context) {
+        if !self.save_as.open {
+            return;
+        }
+        let focus = self.save_as.focus;
+        self.save_as.focus = false;
+        let frame = Frame::NONE
+            .fill(self.theme.bg)
+            .stroke(Stroke::new(1.0, self.theme.hairline))
+            .corner_radius(8)
+            .inner_margin(Margin::same(16));
+        top_right_modal("hush-save-as", 1.0)
+            .backdrop_color(faded_backdrop(&self.theme, 120.0, 1.0))
+            .frame(frame)
+            .show(ctx, |ui| {
+                Self::search_frame_body(ui, &self.theme, "Save as", String::new());
+                Self::labeled_input(
+                    ui,
+                    &self.theme,
+                    "hush-save-as-path",
+                    &mut self.save_as.path,
+                    "Full file path…",
+                    focus,
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("↵ save    esc close")
+                        .small()
+                        .color(self.theme.muted),
+                );
+            });
+    }
+
+    /// Open File Pilot at the relevant directory. Falls back to the standard
+    /// install location; the settings file can point elsewhere.
+    fn reveal_in_file_pilot(&mut self) {
+        let dir = self.browse_root();
+        let Some(exe) = self.file_pilot_exe() else {
+            self.error = Some("File Pilot not found — set file_pilot in settings.json".into());
+            return;
+        };
+        match std::process::Command::new(&exe).arg(&dir).spawn() {
+            Ok(_child) => {
+                self.error = None;
+            }
+            Err(e) => {
+                self.error = Some(format!("couldn't launch File Pilot: {e}"));
+            }
+        }
+    }
+
+    fn file_pilot_exe(&self) -> Option<PathBuf> {
+        if let Some(configured) = &self.file_pilot {
+            let path = PathBuf::from(configured);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+        // The test harness must never launch real GUI apps.
+        #[cfg(not(test))]
+        {
+            if let Some(local) = dirs::executable_dir() {
+                let candidate = local.join("FilePilot").join("FPilot.exe");
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
     }
 
     fn status_strip(&self, ui: &mut egui::Ui) {
@@ -1456,6 +1853,7 @@ impl Hush {
     }
 
     #[cfg(test)]
+    #[cfg(test)]
     pub(crate) fn selection(&self) -> (usize, usize) {
         self.editor.cursor.range()
     }
@@ -1486,6 +1884,31 @@ impl Hush {
 
     pub(crate) fn save_session_for_test(&mut self) {
         save_session(self);
+    }
+
+    pub(crate) fn browser_open(&self) -> bool {
+        self.browser.open
+    }
+
+    pub(crate) fn save_as_open(&self) -> bool {
+        self.save_as.open
+    }
+
+    pub(crate) fn set_save_as_path(&mut self, path: &str) {
+        self.save_as.path = path.to_string();
+    }
+
+    pub(crate) fn set_browser_filter(&mut self, filter: &str) {
+        self.browser.filter = filter.to_string();
+        self.browser.selected = 0;
+    }
+
+    pub(crate) fn run_reveal_command(&mut self) {
+        self.reveal_in_file_pilot();
+    }
+
+    pub(crate) fn error_text(&self) -> Option<String> {
+        self.error.clone()
     }
 
     pub(crate) fn line_count(&self) -> usize {
@@ -1611,18 +2034,20 @@ impl eframe::App for Hush {
             }
         }
         if ui.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(Key::O)) {
-            self.pick_workspace();
+            self.open_browser(true);
         }
         // App-level shortcuts (the editor ignores them via the ctrl guard).
         if ui.input(|i| i.modifiers.ctrl && i.key_pressed(Key::S)) {
             self.save();
         }
         if ui.input(|i| i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(Key::O)) {
-            self.pick_file();
+            self.open_browser(false);
         }
         if !self.switcher.open
             && !self.search.any_open()
             && !self.palette.open
+            && !self.browser.open
+            && !self.save_as.open
             && ui.input(|i| i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(Key::P))
         {
             self.open_switcher();
@@ -1673,9 +2098,22 @@ impl eframe::App for Hush {
             self.switcher.open = false;
             self.open_file(path);
         }
+        if let Some((path, workspace)) = self.update_browser(ui) {
+            if workspace {
+                self.set_workspace(path);
+                self.open_switcher();
+            } else {
+                self.open_file(path);
+            }
+        }
+        self.update_save_as(ui);
 
         self.status_strip(ui);
-        let overlay_open = self.switcher.open || self.palette.open || self.search.any_open();
+        let overlay_open = self.switcher.open
+            || self.palette.open
+            || self.browser.open
+            || self.save_as.open
+            || self.search.any_open();
         let find_markers = self.find_markers();
 
         let interaction = egui::CentralPanel::default()
@@ -1719,6 +2157,8 @@ impl eframe::App for Hush {
         }
         self.show_search_overlays(ui.ctx());
         self.show_palette(ui.ctx());
+        self.show_browser(ui.ctx());
+        self.show_save_as(ui.ctx());
 
         // Errors float bottom-right, quiet.
         if let Some(err) = &self.error {
@@ -1769,6 +2209,7 @@ fn save_settings(app: &Hush) {
     let settings = Settings {
         theme: app.theme.name.as_str().to_string(),
         font_size: app.theme.font_size,
+        file_pilot: app.file_pilot.clone(),
     };
     if std::fs::create_dir_all(&root).is_err() {
         return;
