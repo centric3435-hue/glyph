@@ -143,6 +143,7 @@ pub fn show(
     ui: &mut egui::Ui,
     theme: &Theme,
     spans: &mut Option<Arc<Vec<Span>>>,
+    interactive: bool,
 ) -> Interaction {
     let viewport = ui.available_size();
     let (rect, response) = ui.allocate_exact_size(viewport, Sense::click_and_drag());
@@ -167,7 +168,11 @@ pub fn show(
     ui.ctx()
         .request_repaint_after(std::time::Duration::from_millis(300)); // heartbeat: async highlight results
     let mut edits = EditLog::new();
-    let events: Vec<Event> = ui.input(|i| i.events.clone());
+    let events: Vec<Event> = if interactive {
+        ui.input(|i| i.events.clone())
+    } else {
+        Vec::new()
+    };
 
     for event in events {
         match event {
@@ -215,7 +220,7 @@ pub fn show(
     }
 
     // ---- mouse -------------------------------------------------------------
-    if response.clicked() {
+    if interactive && response.clicked() {
         let pos = response.interact_pointer_pos().unwrap_or(rect.min);
         let row = row_at(rect, &m, state.scroll_y, pos.y);
         let col = col_at(&m, t_left, state.scroll_x, pos.x);
@@ -224,7 +229,7 @@ pub fn show(
         state.dragging = true;
         state.reveal_cursor = true;
     }
-    if response.dragged() && state.dragging {
+    if interactive && response.dragged() && state.dragging {
         if let Some(pos) = response.interact_pointer_pos() {
             let row = row_at(rect, &m, state.scroll_y, pos.y);
             let col = col_at(&m, t_left, state.scroll_x, pos.x);
@@ -232,7 +237,7 @@ pub fn show(
             state.reveal_cursor = true;
         }
     }
-    if response.drag_stopped() {
+    if interactive && response.drag_stopped() {
         state.dragging = false;
     }
 

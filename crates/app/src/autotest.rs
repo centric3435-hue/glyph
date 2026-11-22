@@ -185,6 +185,90 @@ fn deleting_entire_multiline_file_paints_same_frame_safely() {
 }
 
 #[test]
+fn workspace_switcher_searches_and_opens_without_editing_current_buffer() {
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "switcher");
+    let original = h.state().buffer_text();
+
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(workspace.path().join("src")).unwrap();
+    std::fs::create_dir_all(workspace.path().join("tests")).unwrap();
+    std::fs::write(workspace.path().join("src/main.py"), "print('main')\n").unwrap();
+    std::fs::write(
+        workspace.path().join("tests/test_main.py"),
+        "def test_main(): pass\n",
+    )
+    .unwrap();
+    std::fs::write(workspace.path().join("README.md"), "hello\n").unwrap();
+
+    h.state_mut()
+        .start_workspace_for_test(workspace.path().to_path_buf());
+    assert!(h.state().switcher_open());
+    settle(&mut h, 100);
+    assert!(h.state().workspace_ready());
+
+    for c in "main".chars() {
+        h.event(eframe::egui::Event::Text(c.to_string()));
+        h.step();
+    }
+    let results = h.state().switcher_results();
+    assert_eq!(results[0], "src/main.py");
+    assert_eq!(
+        h.state().buffer_text(),
+        original,
+        "switcher query must not edit the file"
+    );
+    save_png(&mut h, "file_switcher_results");
+
+    key(&h, eframe::egui::Key::ArrowDown, false, false);
+    key(&h, eframe::egui::Key::Enter, false, false);
+    frames(&mut h, 3);
+    assert!(!h.state().switcher_open());
+    assert_eq!(
+        h.state().current_path().unwrap(),
+        workspace
+            .path()
+            .join("tests/test_main.py")
+            .canonicalize()
+            .unwrap()
+    );
+    assert_eq!(h.state().buffer_text(), "def test_main(): pass\n");
+}
+
+#[test]
+fn ctrl_p_opens_and_escape_closes_switcher() {
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "shortcut_switcher");
+    key(&h, eframe::egui::Key::P, true, false);
+    frames(&mut h, 2);
+    assert!(h.state().switcher_open());
+
+    key(&h, eframe::egui::Key::Escape, false, false);
+    frames(&mut h, 2);
+    assert!(!h.state().switcher_open());
+    assert_eq!(
+        h.state().buffer_text(),
+        sample,
+        "shortcut input must not edit source"
+    );
+}
+
+#[test]
+fn dirty_buffer_is_not_discarded_when_changing_workspace() {
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "dirty_workspace");
+    type_text(&h, "x");
+    h.step();
+    let edited = h.state().buffer_text();
+
+    let workspace = tempfile::tempdir().unwrap();
+    h.state_mut()
+        .start_workspace_for_test(workspace.path().to_path_buf());
+    assert_eq!(h.state().buffer_text(), edited);
+    assert!(!h.state().workspace_ready());
+}
+
+#[test]
 fn typing_in_comment_stays_gray() {
     let sample = sample_py();
     let mut h = harness_with(&sample, "comment");

@@ -4,6 +4,7 @@ mod autotest;
 mod editor;
 mod highlight_worker;
 mod theme;
+mod workspace_worker;
 
 use app::Hush;
 use std::path::PathBuf;

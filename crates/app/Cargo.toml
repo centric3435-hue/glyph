@@ -4,8 +4,13 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+dirs = "7.0.0"
 eframe = "0.37.0"
 egui_kittest = { version = "0.37.0", features = ["eframe", "wgpu"] }
 hush-core = { path = "../core" }
 image = "0.25.10"
 rfd = "0.18.0"
+serde_json = "1.0.154"
+
+[dev-dependencies]
+tempfile = "3.27.0"
