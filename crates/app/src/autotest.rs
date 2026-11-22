@@ -863,11 +863,17 @@ fn palette_lists_commands_and_files() {
     key(&h, eframe::egui::Key::P, true, true);
     frames(&mut h, 2);
 
-    // No query: commands listed first, recent/known files after.
+    // No query: commands only — never a file dump.
     let results = h.state_mut().palette_results();
     assert!(
         results.iter().any(|r| r.contains("Toggle theme")),
         "commands listed: {results:?}"
+    );
+    assert!(
+        !results
+            .iter()
+            .any(|r| r.ends_with(".rs") || r.ends_with(".py")),
+        "no files dumped with an empty query: {results:?}"
     );
 
     // Query for a command; query text must never touch the editor.
@@ -1492,4 +1498,31 @@ fn switcher_lists_folders_and_drills_down() {
         root.path().join("alpha/a.rs").canonicalize().unwrap()
     );
     save_png(&mut h, "switcher_drilled");
+}
+
+#[test]
+fn palette_empty_state_is_commands_only() {
+    let sample = sample_py();
+    let (mut h, _config) = harness_with_fresh_config(&sample, "palette_empty");
+    let root = tempfile::Builder::new()
+        .prefix("glyphpal")
+        .tempdir()
+        .unwrap();
+    std::fs::write(root.path().join("noise.rs"), "fn n() {}\n").unwrap();
+    h.state_mut()
+        .start_workspace_for_test(root.path().to_path_buf());
+    settle(&mut h, 120);
+
+    key(&h, eframe::egui::Key::P, true, true);
+    frames(&mut h, 2);
+    let results = h.state_mut().palette_results();
+    assert!(
+        results.iter().all(|r| !r.ends_with(".rs")),
+        "empty palette must not list workspace files: {results:?}"
+    );
+    assert!(
+        results.iter().any(|r| r.starts_with("Font size:")),
+        "all commands present: {results:?}"
+    );
+    save_png(&mut h, "palette_commands_only");
 }

@@ -1088,7 +1088,10 @@ impl Glyph {
     }
 
     /// Combined command + file entries for the current palette query.
-    /// Cached per query — see `search_matches`.
+    /// Cached per query.
+    ///
+    /// Empty query = commands only: a palette is for actions, not a file
+    /// dump. Files join once you start typing.
     fn palette_entries(&mut self) -> Vec<PaletteEntry> {
         let q = self.palette.query.trim().to_string();
         if let Some((cached_q, cached)) = &self.palette_cache {
@@ -1105,13 +1108,15 @@ impl Glyph {
                     .map(|score| PaletteEntry::Command { index, score })
             })
             .collect();
-        if let Some(index) = self.workspace.as_ref() {
-            for file in index.search(&q, &self.recent, unix_now(), SWITCHER_LIMIT) {
-                entries.push(PaletteEntry::File(file));
+        if !q.is_empty() {
+            if let Some(index) = self.workspace.as_ref() {
+                for file in index.search(&q, &self.recent, unix_now(), SWITCHER_LIMIT) {
+                    entries.push(PaletteEntry::File(file));
+                }
             }
         }
         if q.is_empty() {
-            // No query: commands in fixed order, recent files first.
+            // All commands, fixed order.
             entries.sort_by_key(|entry| match entry {
                 PaletteEntry::Command { index, .. } => *index as i64,
                 PaletteEntry::File(_) => -1,
@@ -1122,8 +1127,8 @@ impl Glyph {
                     .cmp(&a.score())
                     .then_with(|| a.label().cmp(&b.label()))
             });
+            entries.truncate(SWITCHER_LIMIT.max(8));
         }
-        entries.truncate(SWITCHER_LIMIT.max(8));
         self.palette_cache = Some((q, entries.clone()));
         entries
     }
