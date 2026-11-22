@@ -544,14 +544,38 @@ fn find_overlay_finds_and_cycles_matches() {
         "query input is not the editor"
     );
 
-    // "MAX" appears once (line 6, col 0). Enter selects it.
+    // "MAX" appears once (line 6, col 0). Typing alone must follow it —
+    // no Enter needed.
+    frames(&mut h, 2);
+    {
+        let (anchor, head) = h.state().selection_line_col();
+        assert_eq!(anchor, (6, 0), "live follow: selection starts at match");
+        assert_eq!(head, (6, 3), "live follow: selection ends at match");
+    }
+
+    // Enter cycles (wraps back to the only match).
     key(&h, eframe::egui::Key::Enter, false, false);
     frames(&mut h, 2);
-    let (anchor, head) = h.state().selection_line_col();
-    assert_eq!(anchor, (6, 0), "selection starts at the match");
-    assert_eq!(head, (6, 3), "selection ends at the match end");
-    assert_eq!(h.state().line_col(), (6, 3), "caret at selection end");
+    {
+        let (anchor, _) = h.state().selection_line_col();
+        assert_eq!(anchor, (6, 0), "still on the only match after enter");
+    }
     save_png(&mut h, "find_match");
+
+    // Live follow also works for a multi-match query: "0" matches "0.75"
+    // (line 7 col 8) and "0xFF" (line 8 col 6).
+    h.state_mut().set_find_query("0");
+    frames(&mut h, 2);
+    {
+        let (anchor, _) = h.state().selection_line_col();
+        assert_eq!(anchor, (7, 8), "first '0' match selected live");
+    }
+    key(&h, eframe::egui::Key::Enter, false, false);
+    frames(&mut h, 2);
+    {
+        let (anchor, _) = h.state().selection_line_col();
+        assert_eq!(anchor, (8, 6), "enter cycles to the next match");
+    }
 
     // Esc closes and returns control to the editor. Move the caret somewhere
     // neutral first: the find match is still selected, and typing would

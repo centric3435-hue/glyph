@@ -48,6 +48,9 @@ struct SearchState {
     ws_debounce: Option<Instant>,
     current: usize,
     focus: bool,
+    /// The query whose first match the caret already jumped to. Typing a
+    /// new character re-follows; cycling with Enter doesn't.
+    followed_query: String,
 }
 
 impl SearchState {
@@ -66,6 +69,7 @@ impl SearchState {
         self.ws_results.clear();
         self.ws_selected = 0;
         self.current = 0;
+        self.followed_query.clear();
         self.focus = true;
     }
 
@@ -117,6 +121,14 @@ enum SearchKey {
 
 enum SearchAction {
     None,
+}
+
+/// Small search overlays anchor top-right so they never cover the code.
+#[allow(deprecated)]
+fn top_right_modal(id: &'static str) -> egui::Modal {
+    let area =
+        egui::Modal::default_area(egui::Id::new(id)).anchor(egui::Align2::RIGHT_TOP, [-24.0, 24.0]);
+    egui::Modal::new(egui::Id::new(id)).area(area)
 }
 
 pub struct Hush {
@@ -402,6 +414,20 @@ impl Hush {
     }
 
     fn update_search(&mut self, ui: &mut egui::Ui) -> SearchAction {
+        // Live follow: as the query changes, jump to (and select) its first
+        // match so the view scrolls there immediately — Enter is only needed
+        // to cycle onward.
+        if (self.search.find_open || self.search.replace_open)
+            && self.search.followed_query != self.search.query
+        {
+            self.search.followed_query = self.search.query.clone();
+            let matches = self.find_matches();
+            if !matches.is_empty() {
+                self.search.current = 0;
+                let m = matches[0];
+                self.editor.select_range(m.start, m.start + m.len);
+            }
+        }
         let Some(action) = self.handle_search_keys(ui) else {
             return SearchAction::None;
         };
@@ -572,7 +598,7 @@ impl Hush {
             .stroke(Stroke::new(1.0, self.theme.hairline))
             .corner_radius(8)
             .inner_margin(Margin::same(16));
-        egui::Modal::new(egui::Id::new("hush-find"))
+        top_right_modal("hush-find")
             .backdrop_color(Color32::from_black_alpha(120))
             .frame(frame)
             .show(ctx, |ui| {
@@ -611,7 +637,7 @@ impl Hush {
             .stroke(Stroke::new(1.0, self.theme.hairline))
             .corner_radius(8)
             .inner_margin(Margin::same(16));
-        egui::Modal::new(egui::Id::new("hush-replace"))
+        top_right_modal("hush-replace")
             .backdrop_color(Color32::from_black_alpha(120))
             .frame(frame)
             .show(ctx, |ui| {
@@ -660,7 +686,7 @@ impl Hush {
             .stroke(Stroke::new(1.0, self.theme.hairline))
             .corner_radius(8)
             .inner_margin(Margin::same(16));
-        egui::Modal::new(egui::Id::new("hush-goto"))
+        top_right_modal("hush-goto")
             .backdrop_color(Color32::from_black_alpha(120))
             .frame(frame)
             .show(ctx, |ui| {
@@ -984,6 +1010,12 @@ impl Hush {
     pub(crate) fn selection_line_col(&self) -> ((usize, usize), (usize, usize)) {
         let (a, b) = self.editor.cursor.range();
         (self.buffer.line_col(a), self.buffer.line_col(b))
+    }
+
+    /// Replace the find query (test hook for live-follow).
+    pub(crate) fn set_find_query(&mut self, query: &str) {
+        self.search.query = query.to_string();
+        self.search.followed_query.clear();
     }
 
     pub(crate) fn line_count(&self) -> usize {
