@@ -62,21 +62,76 @@ impl HighlightHandle {
     /// and queues nothing.
     pub fn request(&mut self, lang: Option<Lang>, text: String) {
         self.rev += 1;
-        self.spans = None;
         if let Some(lang) = lang {
             let _ = self.tx.send((self.rev, Some(lang), text));
         }
+    }
+
+    /// Invalidate in-flight results after an edit while retaining the current
+    /// spans. The editor transforms those spans synchronously; the background
+    /// worker will replace them when the latest snapshot is ready.
+    pub fn invalidate(&mut self) {
+        self.rev += 1;
     }
 
     /// Apply finished results. Returns true if fresh spans arrived.
     pub fn poll(&mut self) -> bool {
         let mut fresh = false;
         while let Ok((rev, spans)) = self.rx.try_recv() {
-            if rev == self.rev {
-                self.spans = spans;
-                fresh = true;
-            }
+            fresh |= self.apply_result(rev, spans);
         }
         fresh
+    }
+
+    fn apply_result(&mut self, rev: u64, spans: Option<Arc<Vec<Span>>>) -> bool {
+        if rev != self.rev {
+            return false;
+        }
+        self.spans = spans;
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hush_core::highlight::Style;
+
+    #[test]
+    fn request_keeps_current_spans_visible() {
+        let mut worker = HighlightHandle::new();
+        let stable = Arc::new(vec![Span {
+            start: 0,
+            end: 3,
+            style: Style::Number,
+        }]);
+        worker.spans = Some(stable.clone());
+
+        worker.request(Some(Lang::Python), "x = 42\n".repeat(20_000));
+        assert_eq!(worker.spans.as_deref(), Some(stable.as_ref()));
+    }
+
+    #[test]
+    fn stale_result_cannot_replace_spans_after_edit() {
+        let mut worker = HighlightHandle::new();
+        let stable = Arc::new(vec![Span {
+            start: 0,
+            end: 3,
+            style: Style::Comment,
+        }]);
+        worker.spans = Some(stable.clone());
+
+        worker.request(Some(Lang::Python), "# old snapshot\n".repeat(10_000));
+        worker.invalidate();
+
+        // Wait for the queued snapshot to finish and prove it carries the
+        // invalidated revision before checking it cannot be applied.
+        let (stale_rev, _) = worker
+            .rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("worker should finish the queued snapshot");
+        assert_ne!(stale_rev, worker.rev);
+        assert!(!worker.apply_result(stale_rev, Some(Arc::new(vec![]))));
+        assert_eq!(worker.spans.as_deref(), Some(stable.as_ref()));
     }
 }

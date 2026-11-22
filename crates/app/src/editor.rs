@@ -1,9 +1,7 @@
 //! The editor widget: custom-painted text with a real cursor, selection,
 //! scrolling and keyboard handling. Only visible lines are laid out.
 
-use eframe::egui::{
-    self, Align2, Color32, Event, FontId, Key, Modifiers, Pos2, Rect, Sense, Vec2,
-};
+use eframe::egui::{self, Align2, Color32, Event, FontId, Key, Modifiers, Pos2, Rect, Sense, Vec2};
 use hush_core::buffer::{self, Buffer};
 use hush_core::cursor::Cursor;
 use hush_core::highlight::Span;
@@ -16,25 +14,14 @@ const LEFT_PAD: f32 = 16.0;
 const GUTTER_GAP: f32 = 14.0;
 const RIGHT_PAD: f32 = 48.0;
 
-/// What changed this frame. The app uses these to keep highlight spans
-/// in sync with the text (snapshots for undo, shifts for live edits).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EditKind {
-    Edit,
-    Undo,
-    Redo,
-}
-
+/// What changed this frame. The app uses this to debounce background parsing.
 #[derive(Clone, Copy, Debug)]
 pub struct EditRecord {
-    pub kind: EditKind,
     pub start: usize,
     pub removed: usize,
     pub inserted: usize,
     /// Inserted text contains a newline (can't inherit a single-line span).
     pub multiline: bool,
-    /// This edit started a new undo group in the buffer.
-    pub new_group: bool,
 }
 
 pub type EditLog = Vec<EditRecord>;
@@ -48,16 +35,15 @@ pub struct Metrics {
 
 /// Everything needed to map document coordinates to screen pixels.
 /// Recorded every frame; tests use it to aim synthetic clicks.
+#[cfg(test)]
 #[derive(Clone, Copy)]
 pub struct Layout {
     pub rect: Rect,
     pub m: RowMetrics,
     pub gutter_w: f32,
-    pub scroll_x: f32,
-    pub scroll_y: f32,
-    pub total_lines: usize,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy)]
 pub struct RowMetrics {
     pub row_height: f32,
@@ -76,6 +62,7 @@ pub struct EditorState {
     /// Set when the caret moved; consumed to scroll it into view.
     reveal_cursor: bool,
     /// Geometry of the last frame (tests aim clicks with this).
+    #[cfg(test)]
     last_layout: Option<Layout>,
 }
 
@@ -89,22 +76,20 @@ impl Default for EditorState {
             dragging: false,
             galleys: HashMap::new(),
             reveal_cursor: false,
+            #[cfg(test)]
             last_layout: None,
         }
     }
 }
 
 impl EditorState {
-    /// Layout of the most recent frame.
-    pub(crate) fn layout(&self) -> Option<Layout> {
-        self.last_layout
-    }
-
+    #[cfg(test)]
     pub(crate) fn cursor_head(&self) -> usize {
         self.cursor.head
     }
 
     /// Screen position of a document (line, col), same math the painter uses.
+    #[cfg(test)]
     pub(crate) fn screen_pos(&self, line: usize, col: usize) -> Option<Pos2> {
         let l = self.last_layout?;
         let x = text_left(l.rect, l.gutter_w) + col as f32 * l.m.char_width - self.scroll_x;
@@ -113,6 +98,7 @@ impl EditorState {
     }
 
     /// Click at this screen position lands on document (line, col).
+    #[cfg(test)]
     pub(crate) fn doc_pos_of(&self, line: usize, col: usize) -> Option<Pos2> {
         self.screen_pos(line, col)
     }
@@ -138,11 +124,15 @@ fn text_left(rect: Rect, gutter_w: f32) -> f32 {
 }
 
 fn row_at(rect: Rect, m: &Metrics, scroll_y: f32, y: f32) -> usize {
-    (((y - rect.top()) + scroll_y) / m.row_height).max(0.0).floor() as usize
+    (((y - rect.top()) + scroll_y) / m.row_height)
+        .max(0.0)
+        .floor() as usize
 }
 
 fn col_at(m: &Metrics, text_left: f32, scroll_x: f32, x: f32) -> usize {
-    (((x - text_left) + scroll_x) / m.char_width).max(0.0).round() as usize
+    (((x - text_left) + scroll_x) / m.char_width)
+        .max(0.0)
+        .round() as usize
 }
 
 // ---- the widget --------------------------------------------------------------
@@ -152,7 +142,7 @@ pub fn show(
     buffer: &mut Buffer,
     ui: &mut egui::Ui,
     theme: &Theme,
-    spans: Option<&[Span]>,
+    spans: &mut Option<Arc<Vec<Span>>>,
 ) -> Interaction {
     let viewport = ui.available_size();
     let (rect, response) = ui.allocate_exact_size(viewport, Sense::click_and_drag());
@@ -162,23 +152,21 @@ pub fn show(
     let gutter_w = gutter_width(&m, total_lines);
     let t_left = text_left(rect, gutter_w);
 
-    state.last_layout = Some(Layout {
-        rect,
-        m: RowMetrics {
-            row_height: m.row_height,
-            char_width: m.char_width,
-        },
-        gutter_w,
-        scroll_x: state.scroll_x,
-        scroll_y: state.scroll_y,
-        total_lines,
-    });
+    #[cfg(test)]
+    {
+        state.last_layout = Some(Layout {
+            rect,
+            m: RowMetrics {
+                row_height: m.row_height,
+                char_width: m.char_width,
+            },
+            gutter_w,
+        });
+    }
 
     ui.ctx()
         .request_repaint_after(std::time::Duration::from_millis(300)); // heartbeat: async highlight results
     let mut edits = EditLog::new();
-    let prev_head = state.cursor.head;
-    let prev_scroll_y = state.scroll_y;
     let events: Vec<Event> = ui.input(|i| i.events.clone());
 
     for event in events {
@@ -189,10 +177,10 @@ pub fn show(
                     continue; // shortcuts like Ctrl+S must not type "s"
                 }
                 if !text.is_empty() {
-                    insert_text(state, buffer, &text, &mut edits);
+                    insert_text(state, buffer, &text, &mut edits, spans);
                 }
             }
-            Event::Paste(text) => insert_text(state, buffer, &text, &mut edits),
+            Event::Paste(text) => insert_text(state, buffer, &text, &mut edits, spans),
             Event::Copy => {
                 if state.cursor.is_selection() {
                     ui.ctx().copy_text(state.cursor.selected_text(buffer));
@@ -201,14 +189,18 @@ pub fn show(
             Event::Cut => {
                 if state.cursor.is_selection() {
                     ui.ctx().copy_text(state.cursor.selected_text(buffer));
-                    delete_selection(state, buffer, &mut edits);
+                    delete_selection(state, buffer, &mut edits, spans);
                 }
             }
-            Event::Key { key, pressed: true, modifiers, .. } => {
-                if key == Key::Space {
-                    eprintln!("hush dbg: Space key ctrl={}", modifiers.ctrl);
-                }
-                handle_key(state, buffer, key, modifiers, &m, viewport.y, &mut edits);
+            Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } => {
+                handle_key(
+                    state, buffer, key, modifiers, &m, viewport.y, &mut edits, spans,
+                );
             }
             Event::MouseWheel { delta, .. } => {
                 let content_h = total_lines as f32 * m.row_height;
@@ -251,28 +243,40 @@ pub fn show(
 
     reveal_cursor(state, buffer, &m, viewport);
 
-    // Temporary diagnostics for the reported space/top-jump bug.
-    if state.cursor.head == 0 && prev_head > 0 {
-        eprintln!(
-            "hush dbg: caret jumped to 0 (was {prev_head}) edits={edits:?} ctrl={}",
-            ui.input(|i| i.modifiers.ctrl)
-        );
-    }
-    if (state.scroll_y - prev_scroll_y).abs() > 5.0 * m.row_height {
-        eprintln!(
-            "hush dbg: scroll jumped {:.0} -> {:.0} (head {}, {:?})",
-            prev_scroll_y,
-            state.scroll_y,
-            state.cursor.head,
-            buffer.line_col(state.cursor.head)
-        );
-    }
-
     // ---- paint -------------------------------------------------------------
     let painter = ui.painter_at(rect);
-    paint_selection(state, buffer, &painter, &m, rect, gutter_w, total_lines, theme);
-    paint_text(ui.ctx(), state, buffer, &painter, &m, rect, gutter_w, total_lines, theme, spans);
-    paint_cursor(state, buffer, &painter, &m, rect, gutter_w, total_lines, theme);
+    paint_selection(
+        state,
+        buffer,
+        &painter,
+        &m,
+        rect,
+        gutter_w,
+        total_lines,
+        theme,
+    );
+    paint_text(
+        ui.ctx(),
+        state,
+        buffer,
+        &painter,
+        &m,
+        rect,
+        gutter_w,
+        total_lines,
+        theme,
+        spans.as_deref().map(|v| v.as_slice()),
+    );
+    paint_cursor(
+        state,
+        buffer,
+        &painter,
+        &m,
+        rect,
+        gutter_w,
+        total_lines,
+        theme,
+    );
 
     let _ = !edits.is_empty();
     Interaction { edits }
@@ -313,36 +317,47 @@ fn reveal_cursor(state: &mut EditorState, buffer: &Buffer, m: &Metrics, viewport
 
 // ---- editing helpers -----------------------------------------------------------
 
-fn insert_text(state: &mut EditorState, buffer: &mut Buffer, text: &str, edits: &mut EditLog) {
+fn insert_text(
+    state: &mut EditorState,
+    buffer: &mut Buffer,
+    text: &str,
+    edits: &mut EditLog,
+    spans: &mut Option<Arc<Vec<Span>>>,
+) {
     let (a, b) = state.cursor.range();
-    let new_group = buffer.edit(a, b, text);
+    let _new_group = buffer.edit(a, b, text);
     let inserted = text.chars().count();
-    edits.push(EditRecord {
-        kind: EditKind::Edit,
+    let record = EditRecord {
         start: a,
         removed: b - a,
         inserted,
         multiline: text.contains('\n'),
-        new_group,
-    });
+    };
+    transform_spans(spans, &record);
+    edits.push(record);
     state.cursor = Cursor::collapsed(a + inserted);
     state.goal_col = None;
     state.galleys.clear();
     state.reveal_cursor = true;
 }
 
-fn delete_selection(state: &mut EditorState, buffer: &mut Buffer, edits: &mut EditLog) {
+fn delete_selection(
+    state: &mut EditorState,
+    buffer: &mut Buffer,
+    edits: &mut EditLog,
+    spans: &mut Option<Arc<Vec<Span>>>,
+) {
     if state.cursor.is_selection() {
         let (a, b) = state.cursor.range();
-        let new_group = buffer.edit(a, b, "");
-        edits.push(EditRecord {
-            kind: EditKind::Edit,
+        let _new_group = buffer.edit(a, b, "");
+        let record = EditRecord {
             start: a,
             removed: b - a,
             inserted: 0,
             multiline: false,
-            new_group,
-        });
+        };
+        transform_spans(spans, &record);
+        edits.push(record);
         state.cursor = Cursor::collapsed(a);
         state.goal_col = None;
         state.galleys.clear();
@@ -367,6 +382,7 @@ fn handle_key(
     m: &Metrics,
     viewport_h: f32,
     edits: &mut EditLog,
+    spans: &mut Option<Arc<Vec<Span>>>,
 ) {
     let len = buffer.len_chars();
 
@@ -386,11 +402,15 @@ fn handle_key(
             Key::Z => {
                 if mods.shift {
                     if let Some(e) = buffer.redo() {
-                        edits.push(record_undo_redo(EditKind::Redo, &e));
+                        let record = record_undo_redo(&e);
+                        transform_spans(spans, &record);
+                        edits.push(record);
                         state.cursor = Cursor::collapsed(e.start + e.inserted.chars().count());
                     }
                 } else if let Some(e) = buffer.undo() {
-                    edits.push(record_undo_redo(EditKind::Undo, &e));
+                    let record = record_undo_redo(&e);
+                    transform_spans(spans, &record);
+                    edits.push(record);
                     state.cursor = Cursor::collapsed(e.start);
                 }
                 after_undo(state, buffer);
@@ -398,14 +418,19 @@ fn handle_key(
             }
             Key::Y => {
                 if let Some(e) = buffer.redo() {
-                    edits.push(record_undo_redo(EditKind::Redo, &e));
+                    let record = record_undo_redo(&e);
+                    transform_spans(spans, &record);
+                    edits.push(record);
                     state.cursor = Cursor::collapsed(e.start + e.inserted.chars().count());
                 }
                 after_undo(state, buffer);
                 return;
             }
             Key::A => {
-                state.cursor = Cursor { anchor: 0, head: len };
+                state.cursor = Cursor {
+                    anchor: 0,
+                    head: len,
+                };
                 state.goal_col = None;
                 state.reveal_cursor = true;
                 return;
@@ -431,22 +456,22 @@ fn handle_key(
     }
 
     match key {
-        Key::Enter => insert_text(state, buffer, "\n", edits),
-        Key::Tab => insert_text(state, buffer, "    ", edits),
+        Key::Enter => insert_text(state, buffer, "\n", edits, spans),
+        Key::Tab => insert_text(state, buffer, "    ", edits, spans),
         Key::Backspace => {
             if state.cursor.is_selection() {
-                delete_selection(state, buffer, edits);
+                delete_selection(state, buffer, edits, spans);
             } else if state.cursor.head > 0 {
                 let a = state.cursor.head - 1;
-                let new_group = buffer.edit(a, state.cursor.head, "");
-                edits.push(EditRecord {
-                    kind: EditKind::Edit,
+                let _new_group = buffer.edit(a, state.cursor.head, "");
+                let record = EditRecord {
                     start: a,
                     removed: 1,
                     inserted: 0,
                     multiline: false,
-                    new_group,
-                });
+                };
+                transform_spans(spans, &record);
+                edits.push(record);
                 state.cursor = Cursor::collapsed(a);
                 state.galleys.clear();
                 state.reveal_cursor = true;
@@ -455,17 +480,18 @@ fn handle_key(
         }
         Key::Delete => {
             if state.cursor.is_selection() {
-                delete_selection(state, buffer, edits);
+                delete_selection(state, buffer, edits, spans);
             } else if state.cursor.head < len {
-                let new_group = buffer.edit(state.cursor.head, state.cursor.head + 1, "");
-                edits.push(EditRecord {
-                    kind: EditKind::Edit,
-                    start: state.cursor.head,
+                let at = state.cursor.head;
+                let _new_group = buffer.edit(at, at + 1, "");
+                let record = EditRecord {
+                    start: at,
                     removed: 1,
                     inserted: 0,
                     multiline: false,
-                    new_group,
-                });
+                };
+                transform_spans(spans, &record);
+                edits.push(record);
                 state.galleys.clear();
                 state.reveal_cursor = true;
             }
@@ -520,22 +546,103 @@ fn handle_key(
         Key::PageDown => {
             let rows = (viewport_h / m.row_height).max(1.0) as usize;
             let (line, col) = buffer.line_col(state.cursor.head);
-            let to = buffer.char_of((line + rows).min(buffer.line_count().saturating_sub(1)), col);
+            let to = buffer.char_of(
+                (line + rows).min(buffer.line_count().saturating_sub(1)),
+                col,
+            );
             jump(state, to, mods.shift);
         }
         _ => {}
     }
 }
 
-/// Record an undo/redo's applied change for span snapshot restore.
-fn record_undo_redo(kind: EditKind, e: &hush_core::buffer::Edit) -> EditRecord {
+/// Transform the existing spans through an edit before the next paint.
+/// This same reversible transform is used for normal edits, undo and redo.
+fn transform_spans(spans: &mut Option<Arc<Vec<Span>>>, edit: &EditRecord) {
+    let Some(current) = spans.as_mut() else {
+        return;
+    };
+
+    let old = Arc::make_mut(current);
+    let start = edit.start;
+    let removed_end = start + edit.removed;
+    let delta = edit.inserted as isize - edit.removed as isize;
+
+    // Pick an adjacent syntax class for newly inserted characters. Prefer
+    // the span containing the edit point, then the preceding token, then the
+    // following token. Identifier/plain text remains the base foreground.
+    let inherited = if edit.inserted > 0 && !edit.multiline {
+        old.iter()
+            .find(|s| s.start <= start && start < s.end)
+            .or_else(|| old.iter().rev().find(|s| s.end == start))
+            .or_else(|| old.iter().find(|s| s.start == removed_end))
+            .map(|s| s.style)
+    } else {
+        None
+    };
+
+    let mut next = Vec::with_capacity(old.len() + 2);
+    for span in old.iter() {
+        if span.end <= start {
+            next.push(span.clone());
+        } else if span.start >= removed_end {
+            // At a pure insertion point, spans starting there move right.
+            next.push(Span {
+                start: add_signed(span.start, delta),
+                end: add_signed(span.end, delta),
+                style: span.style,
+            });
+        } else {
+            if span.start < start {
+                next.push(Span {
+                    start: span.start,
+                    end: start,
+                    style: span.style,
+                });
+            }
+            if span.end > removed_end {
+                next.push(Span {
+                    start: start + edit.inserted,
+                    end: add_signed(span.end, delta),
+                    style: span.style,
+                });
+            }
+        }
+    }
+
+    if let Some(style) = inherited.filter(|_| edit.inserted > 0) {
+        next.push(Span {
+            start,
+            end: start + edit.inserted,
+            style,
+        });
+    }
+
+    next.sort_by_key(|s| (s.start, s.end));
+    let mut merged: Vec<Span> = Vec::with_capacity(next.len());
+    for span in next.into_iter().filter(|s| s.end > s.start) {
+        if let Some(last) = merged.last_mut() {
+            if last.style == span.style && last.end == span.start {
+                last.end = span.end;
+                continue;
+            }
+        }
+        merged.push(span);
+    }
+    *old = merged;
+}
+
+fn add_signed(value: usize, delta: isize) -> usize {
+    value.saturating_add_signed(delta)
+}
+
+/// Record an undo/redo's applied change for span transformation.
+fn record_undo_redo(e: &hush_core::buffer::Edit) -> EditRecord {
     EditRecord {
-        kind,
         start: e.start,
         removed: e.removed.chars().count(),
         inserted: e.inserted.chars().count(),
         multiline: e.inserted.contains('\n'),
-        new_group: true,
     }
 }
 
@@ -667,11 +774,16 @@ fn paint_selection(
     let (start_line, start_col) = buffer.line_col(a);
     let (end_line, end_col) = buffer.line_col(b);
     let t_left = text_left(rect, gutter_w);
-    let sel = Color32::from_rgba_unmultiplied(theme.accent.r(), theme.accent.g(), theme.accent.b(), 36);
+    let sel =
+        Color32::from_rgba_unmultiplied(theme.accent.r(), theme.accent.g(), theme.accent.b(), 36);
 
     for line in start_line..=end_line.min(total_lines - 1) {
         let col_a = if line == start_line { start_col } else { 0 };
-        let col_b = if line == end_line { end_col } else { buffer.line_len(line) };
+        let col_b = if line == end_line {
+            end_col
+        } else {
+            buffer.line_len(line)
+        };
         if col_b == col_a {
             continue;
         }

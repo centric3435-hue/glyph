@@ -12,7 +12,10 @@ pub struct Cursor {
 
 impl Cursor {
     pub fn collapsed(at: usize) -> Self {
-        Self { anchor: at, head: at }
+        Self {
+            anchor: at,
+            head: at,
+        }
     }
 
     pub fn is_selection(&self) -> bool {

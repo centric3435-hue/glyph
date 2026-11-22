@@ -6,9 +6,10 @@ use crate::theme::Theme;
 use eframe::egui::{self, Key};
 use hush_core::buffer::Buffer;
 use hush_core::fs;
-use hush_core::highlight::{lang_for_path, Style, Span};
+use hush_core::highlight::lang_for_path;
+#[cfg(test)]
+use hush_core::highlight::{Span, Style};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const HIGHLIGHT_DEBOUNCE: Duration = Duration::from_millis(150);
@@ -19,9 +20,6 @@ pub struct Hush {
     editor: EditorState,
     highlight: HighlightHandle,
     last_edit: Option<Instant>,
-    /// Span snapshots, one per undo group (parallel to the buffer's stack).
-    undo_spans: Vec<Option<Arc<Vec<Span>>>>,
-    redo_spans: Vec<Option<Arc<Vec<Span>>>>,
     error: Option<String>,
 }
 
@@ -45,8 +43,6 @@ impl Hush {
             editor: EditorState::default(),
             highlight: HighlightHandle::new(),
             last_edit: None,
-            undo_spans: Vec::new(),
-            redo_spans: Vec::new(),
             error,
         };
         app.request_highlight(true);
@@ -74,95 +70,12 @@ impl Hush {
         let _ = immediate;
     }
 
-    /// Keep highlight spans in step with the text:
-    /// - Edit: shift/split spans around the change, extending the touched
-    ///   span over newly typed text so nothing flashes white.
-    /// - Undo/Redo: restore the exact span snapshot for that text state.
-    fn sync_spans(&mut self, edits: &[editor::EditRecord]) {
-        for record in edits {
-            match record.kind {
-                editor::EditKind::Edit => {
-                    if record.new_group {
-                        self.undo_spans.push(self.highlight.spans.clone());
-                        self.redo_spans.clear();
-                    }
-                    self.shift_spans(record);
-                }
-                editor::EditKind::Undo => {
-                    if let Some(snapshot) = self.undo_spans.pop() {
-                        self.redo_spans.push(self.highlight.spans.clone());
-                        self.highlight.spans = snapshot;
-                    }
-                }
-                editor::EditKind::Redo => {
-                    if let Some(snapshot) = self.redo_spans.pop() {
-                        self.undo_spans.push(self.highlight.spans.clone());
-                        self.highlight.spans = snapshot;
-                    }
-                }
-            }
-        }
-    }
-
-    /// Shift existing spans around one live edit.
-    fn shift_spans(&mut self, record: &editor::EditRecord) {
-        let Some(arc) = self.highlight.spans.as_mut() else {
-            return;
-        };
-        let spans = Arc::make_mut(arc);
-        let start = record.start;
-        let edit_end = start + record.removed;
-        let delta = record.inserted as isize - record.removed as isize;
-
-        let mut out = Vec::with_capacity(spans.len() + 1);
-        for s in spans.iter() {
-            if s.end <= start {
-                out.push(s.clone());
-            } else if s.start >= edit_end {
-                out.push(Span {
-                    start: add_isize(s.start, delta),
-                    end: add_isize(s.end, delta),
-                    style: s.style,
-                });
-            } else {
-                // Overlaps the edited range: keep the untouched head and tail.
-                if s.start < start {
-                    out.push(Span { start: s.start, end: start, style: s.style });
-                }
-                if s.end > edit_end {
-                    out.push(Span {
-                        start: add_isize(edit_end, delta),
-                        end: add_isize(s.end, delta),
-                        style: s.style,
-                    });
-                }
-            }
-        }
-
-        // Typed text inherits the color of the token it continues: a span
-        // ending exactly at the insertion point extends over the new text.
-        // (Multi-line inserts can't inherit a single-line span.)
-        if record.inserted > 0 && !record.multiline {
-            for s in out.iter_mut() {
-                if s.end == start && s.start < start {
-                    s.end = start + record.inserted;
-                    break;
-                }
-            }
-        }
-
-        out.retain(|s| s.end > s.start);
-        *spans = out;
-    }
-
     fn open_file(&mut self, path: PathBuf) {
         match Buffer::open(&path) {
             Ok(buffer) => {
                 self.buffer = buffer;
                 self.editor = EditorState::default();
                 self.highlight.spans = None;
-                self.undo_spans.clear();
-                self.redo_spans.clear();
                 self.last_edit = None;
                 self.error = None;
                 self.request_highlight(true);
@@ -205,16 +118,11 @@ impl Hush {
             .frame(egui::Frame::NONE.fill(self.theme.bg))
             .show(ui, |ui| {
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    let muted =
-                        |s: String| egui::RichText::new(s).small().color(self.theme.muted);
+                    let muted = |s: String| egui::RichText::new(s).small().color(self.theme.muted);
 
                     ui.label(muted(self.file_label()));
                     if self.buffer.dirty() {
-                        ui.label(
-                            egui::RichText::new("●")
-                                .small()
-                                .color(self.theme.accent),
-                        );
+                        ui.label(egui::RichText::new("●").small().color(self.theme.accent));
                     }
                     ui.label(muted(format!("Ln {}, Col {}", line + 1, col + 1)));
                     ui.label(muted(format!("{} lines", self.buffer.line_count())));
@@ -225,10 +133,6 @@ impl Hush {
                 });
             });
     }
-}
-
-fn add_isize(v: usize, d: isize) -> usize {
-    (v as isize + d).max(0) as usize
 }
 
 #[cfg(test)]
@@ -247,10 +151,6 @@ impl Hush {
 
     pub(crate) fn line_col(&self) -> (usize, usize) {
         self.buffer.line_col(self.editor.cursor_head())
-    }
-
-    pub(crate) fn line_count(&self) -> usize {
-        self.buffer.line_count()
     }
 
     pub(crate) fn line_content(&self, i: usize) -> String {
@@ -282,11 +182,6 @@ impl Hush {
     pub(crate) fn click_pos(&self, line: usize, col: usize) -> Option<eframe::egui::Pos2> {
         self.editor.doc_pos_of(line, col)
     }
-
-    #[cfg(test)]
-    pub(crate) fn editor_layout(&self) -> Option<crate::editor::Layout> {
-        self.editor.layout()
-    }
 }
 
 impl eframe::App for Hush {
@@ -301,22 +196,29 @@ impl eframe::App for Hush {
 
         self.status_strip(ui);
 
-        let spans = self.highlight.spans.clone();
         let interaction = egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(self.theme.bg))
             .show(ui, |ui| {
-                let spans: Option<&[Span]> = spans.as_deref().map(|v| v.as_slice());
-                editor::show(&mut self.editor, &mut self.buffer, ui, &self.theme, spans)
+                editor::show(
+                    &mut self.editor,
+                    &mut self.buffer,
+                    ui,
+                    &self.theme,
+                    &mut self.highlight.spans,
+                )
             })
             .inner;
 
         if !interaction.edits.is_empty() {
             self.last_edit = Some(Instant::now());
-            self.sync_spans(&interaction.edits);
+            self.highlight.invalidate();
         }
 
         // Debounced rehighlight after typing pauses.
-        if self.last_edit.is_some_and(|t| t.elapsed() >= HIGHLIGHT_DEBOUNCE) {
+        if self
+            .last_edit
+            .is_some_and(|t| t.elapsed() >= HIGHLIGHT_DEBOUNCE)
+        {
             self.last_edit = None;
             self.request_highlight(false);
         }

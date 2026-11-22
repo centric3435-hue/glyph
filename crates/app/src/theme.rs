@@ -47,10 +47,7 @@ impl Theme {
                 env!("CARGO_MANIFEST_DIR")
             ),
         ];
-        if let Some(bytes) = font_candidates
-            .iter()
-            .find_map(|p| std::fs::read(p).ok())
-        {
+        if let Some(bytes) = font_candidates.iter().find_map(|p| std::fs::read(p).ok()) {
             fonts
                 .font_data
                 .insert(self.mono_family.clone(), FontData::from_owned(bytes).into());
@@ -92,7 +89,7 @@ impl Theme {
         match style {
             Style::Normal => self.fg,
             Style::Keyword => Color32::from_rgb(0x81, 0xA1, 0xC1), // nord blue
-            Style::Str => Color32::from_rgb(0xA3, 0xBE, 0x8C),    // nord green
+            Style::Str => Color32::from_rgb(0xA3, 0xBE, 0x8C),     // nord green
             Style::Comment => self.muted,
             Style::Number => Color32::from_rgb(0xB4, 0x8E, 0xAD), // nord purple
             Style::Function => Color32::from_rgb(0x88, 0xC0, 0xD0), // frost cyan

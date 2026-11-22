@@ -100,9 +100,25 @@ fn query_of(lang: Lang) -> &'static str {
 
 /// Names the highlighter may emit; anything unrecognized is ignored.
 const RECOGNIZED: &[&str] = &[
-    "keyword", "string", "comment", "number", "function", "type", "constant",
-    "property", "escape", "builtin", "constructor", "attribute", "tag",
-    "operator", "punctuation", "variable", "label", "include", "annotation",
+    "keyword",
+    "string",
+    "comment",
+    "number",
+    "function",
+    "type",
+    "constant",
+    "property",
+    "escape",
+    "builtin",
+    "constructor",
+    "attribute",
+    "tag",
+    "operator",
+    "punctuation",
+    "variable",
+    "label",
+    "include",
+    "annotation",
 ];
 
 fn style_of_capture(name: &str) -> Style {
@@ -194,7 +210,11 @@ impl HighlightEngine {
                     advance(text, &mut byte_pos, &mut char_pos, end);
                     if let Some(style) = stack.last().copied() {
                         if style != Style::Normal && end > start {
-                            spans.push(Span { start: s, end: char_pos, style });
+                            spans.push(Span {
+                                start: s,
+                                end: char_pos,
+                                style,
+                            });
                         }
                     }
                 }
@@ -222,7 +242,9 @@ impl HighlightEngine {
 /// Walk from `byte_pos` to `target`, both char-boundary positions.
 fn advance(text: &str, byte_pos: &mut usize, char_pos: &mut usize, target: usize) {
     while *byte_pos < target {
-        let Some(c) = text[*byte_pos..].chars().next() else { break };
+        let Some(c) = text[*byte_pos..].chars().next() else {
+            break;
+        };
         *byte_pos += c.len_utf8();
         *char_pos += 1;
     }
@@ -236,7 +258,10 @@ mod tests {
     fn every_query_builds() {
         let mut e = HighlightEngine::new();
         for lang in ALL_LANGS {
-            assert!(e.config_for(lang).is_some(), "query for {lang:?} failed to build");
+            assert!(
+                e.config_for(lang).is_some(),
+                "query for {lang:?} failed to build"
+            );
         }
     }
 
@@ -246,7 +271,10 @@ mod tests {
         let spans = e
             .highlight(Lang::Python, "def foo(a):\n    # hi\n    return \"bar\"\n")
             .expect("python highlights");
-        assert!(spans.iter().any(|s| s.style == Style::Keyword), "keyword colored");
+        assert!(
+            spans.iter().any(|s| s.style == Style::Keyword),
+            "keyword colored"
+        );
         assert!(spans.iter().any(|s| s.style == Style::Comment));
         assert!(spans.iter().any(|s| s.style == Style::Str));
         assert!(spans.iter().any(|s| s.style == Style::Function));

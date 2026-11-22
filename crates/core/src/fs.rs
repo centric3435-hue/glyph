@@ -37,7 +37,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("hush_save_test.txt");
         save_atomic(&path, "line one\nline two\n").unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "line one\nline two\n");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "line one\nline two\n"
+        );
         let _ = std::fs::remove_file(&path);
     }
 }

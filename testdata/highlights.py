@@ -26,7 +26,7 @@ COMPLEX_E = 1e-9
 
 @dataclass
 class Connection:
-    """A fake connection object with typed fields."""
+    """A fake connection object with typed fields."""  
 
     host: str = "localhost"
     port: int = 8080
@@ -36,14 +36,11 @@ class Connection:
 
     def open(self) -> "Connection":
         """Open the connection and return self for chaining."""
-        print(f"connecting to {self.host}:{self.port}")
-        self.tags.append("opened")
-        self.closed = False
-        return self
+        print(f"connecting to {self.host}:{self.port}")  
 
     def close(self):
         self.closed = True
-        print(f"connection closed after {self.timeout}s")
+        print(f"connection closed after {self.timeout}s")  
 
     @property
     def address(self) -> str:

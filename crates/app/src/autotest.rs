@@ -113,6 +113,15 @@ fn click(h: &mut Harness<Hush>, line: usize, col: usize) {
     h.step();
 }
 
+fn style_at(styles: &[(usize, Style)], col: usize) -> Style {
+    styles
+        .iter()
+        .rev()
+        .find(|(start, _)| *start <= col)
+        .map(|(_, style)| *style)
+        .unwrap_or(Style::Normal)
+}
+
 // ---- tests -------------------------------------------------------------------
 
 #[test]
@@ -125,7 +134,11 @@ fn click_places_caret_immediately() {
     frames(&mut h, 3);
 
     let app = h.state();
-    assert_eq!(app.line_col(), (6, 8), "caret must be exactly at the click point");
+    assert_eq!(
+        app.line_col(),
+        (6, 8),
+        "caret must be exactly at the click point"
+    );
     save_png(&mut h, "click_caret");
 }
 
@@ -139,14 +152,17 @@ fn typing_in_comment_stays_gray() {
     click(&mut h, 5, col);
     assert_eq!(h.state().line_col(), (5, col), "caret at comment end");
 
-    // Type inside the comment.
-    type_text(&h, " more words");
-    frames(&mut h, 8); // during the debounce window: colors must already hold
-    let styles = h.state().line_styles(5);
-    assert!(
-        styles.iter().all(|(_, s)| *s == Style::Comment),
-        "typed text inside comment must be comment-colored immediately, got {styles:?}"
-    );
+    // Type one character per frame, checking the actual painted-state model
+    // immediately after every keystroke (not just after the debounce).
+    for c in " more words".chars() {
+        h.event(eframe::egui::Event::Text(c.to_string()));
+        h.step();
+        let styles = h.state().line_styles(5);
+        assert!(
+            styles.iter().all(|(_, s)| *s == Style::Comment),
+            "typed text inside comment must be comment-colored on every frame, got {styles:?}"
+        );
+    }
     settle(&mut h, 250); // debounce fires, rehighlight replaces spans
     let styles = h.state().line_styles(5);
     assert!(
@@ -166,14 +182,24 @@ fn typing_in_string_stays_green() {
     let col = line11.find("hello").unwrap() + 2;
     click(&mut h, 11, col);
 
-    type_text(&h, "XY");
-    frames(&mut h, 8);
-    let styles = h.state().line_styles(11);
-    let inside =
-        |c: usize| styles.iter().rev().find(|(start, _)| *start <= c).unwrap().1;
-    assert_eq!(inside(col), Style::Str, "clicked inside the string");
-    assert_eq!(inside(col + 1), Style::Str, "typed chars inherit string color");
-    assert_eq!(inside(col + 2), Style::Str, "typed chars inherit string color");
+    for (n, c) in "XY".chars().enumerate() {
+        h.event(eframe::egui::Event::Text(c.to_string()));
+        h.step();
+        let styles = h.state().line_styles(11);
+        let inside = |at: usize| {
+            styles
+                .iter()
+                .rev()
+                .find(|(start, _)| *start <= at)
+                .unwrap()
+                .1
+        };
+        assert_eq!(
+            inside(col + n),
+            Style::Str,
+            "typed char inherits string color in the same frame"
+        );
+    }
     save_png(&mut h, "typing_in_string");
 }
 
@@ -186,16 +212,79 @@ fn extending_number_stays_purple() {
     click(&mut h, 7, 11);
     assert_eq!(h.state().line_col(), (7, 11));
 
-    type_text(&h, "7");
-    frames(&mut h, 8);
+    h.event(eframe::egui::Event::Text("7".to_string()));
+    h.step();
     let styles = h.state().line_styles(7);
-    let inside =
-        |c: usize| styles.iter().rev().find(|(start, _)| *start <= c).unwrap().1;
+    let inside = |c: usize| {
+        styles
+            .iter()
+            .rev()
+            .find(|(start, _)| *start <= c)
+            .unwrap()
+            .1
+    };
     assert_eq!(inside(9), Style::Number, "the number is purple");
     assert_eq!(inside(10), Style::Number, "original digit stays purple");
-    assert_eq!(inside(11), Style::Number, "inserted digit is purple immediately");
-    assert_eq!(inside(12), Style::Number, "inserted digit is purple immediately");
+    assert_eq!(
+        inside(11),
+        Style::Number,
+        "inserted digit is purple immediately"
+    );
+    assert_eq!(
+        inside(12),
+        Style::Number,
+        "inserted digit is purple immediately"
+    );
     save_png(&mut h, "extend_number");
+}
+
+#[test]
+fn extending_integer_42_stays_purple_in_first_painted_frame() {
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "integer_42");
+
+    // `MAX = 42`: insert between 4 and 2, producing 472.
+    click(&mut h, 6, 7);
+    h.event(eframe::egui::Event::Text("7".to_string()));
+    h.step();
+
+    let styles = h.state().line_styles(6);
+    assert_eq!(style_at(&styles, 6), Style::Number);
+    assert_eq!(
+        style_at(&styles, 7),
+        Style::Number,
+        "new digit colored before paint"
+    );
+    assert_eq!(style_at(&styles, 8), Style::Number);
+    save_png(&mut h, "extend_integer_42");
+}
+
+#[test]
+fn inline_comment_edit_does_not_flash_other_code_white() {
+    let sample = sample_py().replace("MAX = 42", "MAX = 42  # baseline comment");
+    let mut h = harness_with(&sample, "inline_comment");
+    let comment_col = sample.lines().nth(6).unwrap().find("#").unwrap() + 3;
+    click(&mut h, 6, comment_col);
+
+    let unaffected: Vec<_> = (0..6).map(|line| h.state().line_styles(line)).collect();
+    for c in "added words".chars() {
+        h.event(eframe::egui::Event::Text(c.to_string()));
+        h.step();
+        let styles = h.state().line_styles(6);
+        assert_eq!(
+            style_at(&styles, comment_col),
+            Style::Comment,
+            "inline comment text should stay comment-colored on every frame"
+        );
+        for (line, before) in unaffected.iter().enumerate() {
+            assert_eq!(
+                h.state().line_styles(line),
+                *before,
+                "line {line} changed color"
+            );
+        }
+    }
+    save_png(&mut h, "inline_comment");
 }
 
 #[test]
@@ -205,7 +294,12 @@ fn held_undo_keeps_colors() {
 
     // Click at end of "MAX = 42" (line 6) and type a run.
     click(&mut h, 6, 8);
-    let spans_before_typing = h.state().spans().map(|s| s.to_vec()).expect("spans present");
+    let spans_before_typing = h
+        .state()
+        .spans()
+        .map(|s| s.to_vec())
+        .expect("spans present");
+    let unaffected_lines: Vec<_> = (0..6).map(|line| h.state().line_styles(line)).collect();
     type_text(&h, "  # typed run");
     settle(&mut h, 250); // rehighlight: spans fresh for the new text
 
@@ -213,6 +307,15 @@ fn held_undo_keeps_colors() {
     for _ in 0..8 {
         key(&h, eframe::egui::Key::Z, true, false);
         frames(&mut h, 2);
+        let app = h.state();
+        assert!(app.spans().is_some(), "undo must never blank syntax colors");
+        for (line, before) in unaffected_lines.iter().enumerate() {
+            assert_eq!(
+                app.line_styles(line),
+                *before,
+                "undo must not recolor untouched line {line}"
+            );
+        }
     }
     let app = h.state();
     assert_eq!(app.buffer_text(), sample, "all typed text must be undone");
@@ -262,7 +365,11 @@ fn spaces_mid_document_then_undo_restores() {
     frames(&mut h, 3);
 
     let app = h.state();
-    assert_eq!(app.buffer_text(), sample, "one undo removes the 3-space run");
+    assert_eq!(
+        app.buffer_text(),
+        sample,
+        "one undo removes the 3-space run"
+    );
     assert_eq!(app.line_col(), (7, 3), "caret back at edit start");
     save_png(&mut h, "space_undo");
 }
@@ -287,4 +394,3 @@ fn caret_line_col_tracks_selection_endpoints() {
     assert_eq!(app.line_col(), (6, 8), "caret at selection end");
     save_png(&mut h, "selection");
 }
-
