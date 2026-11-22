@@ -214,6 +214,9 @@ impl Hush {
         };
         theme = theme.with_font_size(settings.font_size);
         theme.install(&cc.egui_ctx);
+        // Ctrl+= / Ctrl+- drive OUR font size; egui's built-in browser-style
+        // screen zoom must not double-fire on the same keys.
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
 
         let initial_path = path.clone();
         let mut error = None;
@@ -1175,11 +1178,15 @@ impl Hush {
 
 impl eframe::App for Hush {
     fn ui(&mut self, ui: &mut eframe::egui::Ui, _frame: &mut eframe::Frame) {
-        // Theme & font-size controls.
-        if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Equals)) {
+        // Theme & font-size controls. `+` is Shift+= on most layouts, so
+        // accept both keys for zoom-in.
+        let zoom_in = ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Equals))
+            || ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Plus));
+        let zoom_out = ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Minus));
+        if zoom_in {
             self.set_font_size(ui.ctx(), self.theme.font_size + 1.0);
         }
-        if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Minus)) {
+        if zoom_out {
             self.set_font_size(ui.ctx(), self.theme.font_size - 1.0);
         }
         if ui.input_mut(|i| {

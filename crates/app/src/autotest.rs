@@ -756,11 +756,34 @@ fn font_size_keys_scale_and_persist() {
     key(&h, eframe::egui::Key::Minus, true, false);
     key(&h, eframe::egui::Key::Minus, true, false);
     frames(&mut h, 2);
-    assert_eq!(h.state().font_size(), base - 1.0);
+    let after_shrink = h.state().font_size();
+    assert_eq!(after_shrink, base - 1.0);
 
+    // In/out must be perfectly symmetric: +2 then -2 returns to the same size.
+    key(&h, eframe::egui::Key::Equals, true, false);
+    key(&h, eframe::egui::Key::Equals, true, false);
+    frames(&mut h, 2);
+    key(&h, eframe::egui::Key::Minus, true, false);
+    key(&h, eframe::egui::Key::Minus, true, false);
+    frames(&mut h, 2);
+    assert_eq!(
+        h.state().font_size(),
+        after_shrink,
+        "font must return exactly to its pre-roundtrip size"
+    );
+    // Ctrl+Shift+= ('+') also zooms in.
+    key(&h, eframe::egui::Key::Plus, true, false);
+    frames(&mut h, 2);
+    assert_eq!(
+        h.state().font_size(),
+        after_shrink + 1.0,
+        "plus works as zoom-in too"
+    );
+
+    let final_size = h.state().font_size();
     let settings = std::fs::read_to_string(config.join("settings.json")).unwrap();
     assert!(
-        settings.contains(&format!("{}", base - 1.0)),
+        settings.contains(&format!("{}", final_size)),
         "saved: {settings}"
     );
     save_png(&mut h, "font_size");
