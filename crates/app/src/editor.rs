@@ -10,9 +10,10 @@ use std::sync::Arc;
 
 use crate::theme::Theme;
 
-const LEFT_PAD: f32 = 16.0;
-const GUTTER_GAP: f32 = 14.0;
+const LEFT_PAD: f32 = 22.0;
+const GUTTER_GAP: f32 = 16.0;
 const RIGHT_PAD: f32 = 48.0;
+const TOP_PAD: f32 = 10.0;
 
 /// What changed this frame. The app uses this to debounce background parsing.
 #[derive(Clone, Copy, Debug)]
@@ -120,11 +121,13 @@ impl EditorState {
     }
 
     /// Screen position of a document (line, col), same math the painter uses.
+    /// Aims mid-row so clicks never land on a row boundary.
     #[cfg(test)]
     pub(crate) fn screen_pos(&self, line: usize, col: usize) -> Option<Pos2> {
         let l = self.last_layout?;
         let x = text_left(l.rect, l.gutter_w) + col as f32 * l.m.char_width - self.scroll_x;
-        let y = l.rect.top() + line as f32 * l.m.row_height - self.scroll_y;
+        let y = l.rect.top() + TOP_PAD + line as f32 * l.m.row_height + l.m.row_height * 0.5
+            - self.scroll_y;
         Some(Pos2::new(x, y))
     }
 
@@ -138,7 +141,9 @@ impl EditorState {
 pub fn metrics(ui: &egui::Ui, font_id: &FontId) -> Metrics {
     ui.fonts_mut(|f| Metrics {
         font_id: font_id.clone(),
-        row_height: f.row_height(font_id),
+        // A touch more air than the raw row height: breathing room is what
+        // makes code feel calm rather than densified.
+        row_height: f.row_height(font_id) * 1.26,
         char_width: f.glyph_width(font_id, 'M'),
     })
 }
@@ -155,7 +160,7 @@ fn text_left(rect: Rect, gutter_w: f32) -> f32 {
 }
 
 fn row_at(rect: Rect, m: &Metrics, scroll_y: f32, y: f32) -> usize {
-    (((y - rect.top()) + scroll_y) / m.row_height)
+    (((y - rect.top() - TOP_PAD) + scroll_y) / m.row_height)
         .max(0.0)
         .floor() as usize
 }
@@ -881,7 +886,7 @@ fn paint_text(
         let galley = line_galley(ctx, state, buffer, m, theme, row, spans);
         let pos = Pos2::new(
             t_left - state.scroll_x,
-            rect.top() + row as f32 * m.row_height - state.scroll_y,
+            rect.top() + TOP_PAD + row as f32 * m.row_height - state.scroll_y,
         );
         painter.galley(pos, galley, theme.fg);
     }
@@ -901,7 +906,7 @@ fn paint_text(
         painter.text(
             Pos2::new(
                 gutter_right,
-                rect.top() + row as f32 * m.row_height - state.scroll_y,
+                rect.top() + TOP_PAD + row as f32 * m.row_height - state.scroll_y,
             ),
             Align2::RIGHT_TOP,
             &(row + 1).to_string(),
@@ -943,7 +948,7 @@ fn paint_selection(
         }
         let x0 = t_left + col_a as f32 * m.char_width - state.scroll_x;
         let x1 = t_left + col_b as f32 * m.char_width - state.scroll_x;
-        let y = rect.top() + line as f32 * m.row_height - state.scroll_y;
+        let y = rect.top() + TOP_PAD + line as f32 * m.row_height - state.scroll_y;
         painter.rect_filled(
             Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x1, y + m.row_height)),
             0.0,
@@ -977,7 +982,7 @@ fn paint_find_markers(
         let end_col = col + marker.len;
         let x0 = t_left + col as f32 * m.char_width - state.scroll_x;
         let x1 = t_left + end_col as f32 * m.char_width - state.scroll_x;
-        let y = rect.top() + line as f32 * m.row_height - state.scroll_y;
+        let y = rect.top() + TOP_PAD + line as f32 * m.row_height - state.scroll_y;
         if y < rect.top() - m.row_height || y > rect.bottom() {
             continue;
         }
@@ -1014,7 +1019,7 @@ fn paint_current_line(
     if line > total_lines.saturating_sub(1) {
         return;
     }
-    let y = rect.top() + line as f32 * m.row_height - state.scroll_y;
+    let y = rect.top() + TOP_PAD + line as f32 * m.row_height - state.scroll_y;
     if y < rect.top() - m.row_height || y > rect.bottom() {
         return;
     }
@@ -1045,7 +1050,7 @@ fn paint_cursor(
         return;
     }
     let x = text_left(rect, gutter_w) + col as f32 * m.char_width - state.scroll_x;
-    let y = rect.top() + line as f32 * m.row_height - state.scroll_y;
+    let y = rect.top() + TOP_PAD + line as f32 * m.row_height - state.scroll_y;
     if y < rect.top() - m.row_height || y > rect.bottom() {
         return;
     }

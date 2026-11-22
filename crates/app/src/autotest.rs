@@ -53,9 +53,14 @@ fn harness_with(sample: &str, name: &str) -> Harness<'static, Glyph> {
     let path = dir.join(format!("{name}.py"));
     std::fs::write(&path, sample).unwrap();
 
+    // Never touch the user's real config from tests.
+    let config = dir.join(format!("{name}-shared-config"));
+    let _ = std::fs::remove_dir_all(&config);
+    std::fs::create_dir_all(&config).unwrap();
+
     let mut harness = Harness::builder()
         .with_size(eframe::egui::vec2(900.0, 600.0))
-        .build_eframe(|cc| Glyph::new(cc, Some(path)));
+        .build_eframe(|cc| Glyph::new_with_config(cc, Some(path), Some(config)));
     harness.set_pixels_per_point(1.0);
     settle(&mut harness, 100); // let the first frames + highlight land
     harness
@@ -82,9 +87,14 @@ fn harness_with_fresh_config(sample: &str, name: &str) -> (Harness<'static, Glyp
 }
 
 fn harness_for_path(path: PathBuf) -> Harness<'static, Glyph> {
+    let config = std::env::temp_dir()
+        .join("glyph-autotest")
+        .join("for-path-config");
+    let _ = std::fs::remove_dir_all(&config);
+    std::fs::create_dir_all(&config).unwrap();
     let mut harness = Harness::builder()
         .with_size(eframe::egui::vec2(900.0, 600.0))
-        .build_eframe(|cc| Glyph::new(cc, Some(path)));
+        .build_eframe(|cc| Glyph::new_with_config(cc, Some(path), Some(config)));
     harness.set_pixels_per_point(1.0);
     settle(&mut harness, 100);
     harness
@@ -719,23 +729,53 @@ fn workspace_search_opens_file_at_match() {
 fn theme_toggle_flips_and_persists() {
     let sample = sample_py();
     let (mut h, config) = harness_with_fresh_config(&sample, "theme");
-    assert_eq!(h.state().theme_name(), ThemeName::Dark);
+    assert_eq!(
+        h.state().theme_name(),
+        ThemeName::Everforest,
+        "Everforest is the default"
+    );
 
-    key(&h, eframe::egui::Key::D, true, true);
-    settle(&mut h, 300); // let egui fully apply the theme across passes
-    assert_eq!(h.state().theme_name(), ThemeName::Light);
-    save_png(&mut h, "theme_light");
-
-    // Third mood in the cycle: Everforest.
     key(&h, eframe::egui::Key::D, true, true);
     settle(&mut h, 300);
-    assert_eq!(h.state().theme_name(), ThemeName::Everforest);
-    save_png(&mut h, "theme_everforest");
+    assert_eq!(h.state().theme_name(), ThemeName::Nord);
+    save_png(&mut h, "theme_nord");
 
-    // Persisted immediately; a fresh app instance loads the saved theme.
+    // Second mood in the rotation: Dracula.
+    key(&h, eframe::egui::Key::D, true, true);
+    settle(&mut h, 300);
+    assert_eq!(h.state().theme_name(), ThemeName::Dracula);
+    save_png(&mut h, "theme_dracula");
+
+    // Third: Monokai Pro.
+    key(&h, eframe::egui::Key::D, true, true);
+    settle(&mut h, 300);
+    assert_eq!(h.state().theme_name(), ThemeName::MonokaiPro);
+    save_png(&mut h, "theme_monokai");
+
+    // Onward through Gruvbox, Tokyo Night, Catppuccin to Rosé Pine.
+    for _ in 0..4 {
+        key(&h, eframe::egui::Key::D, true, true);
+        settle(&mut h, 180);
+    }
+    assert_eq!(h.state().theme_name(), ThemeName::RosePine);
+    save_png(&mut h, "theme_rose_pine");
+
+    key(&h, eframe::egui::Key::D, true, true);
+    settle(&mut h, 300);
+    assert_eq!(h.state().theme_name(), ThemeName::Vitesse);
+    save_png(&mut h, "theme_vitesse");
+
+    key(&h, eframe::egui::Key::D, true, true);
+    settle(&mut h, 300);
+    assert_eq!(h.state().theme_name(), ThemeName::DuoToneSea);
+    save_png(&mut h, "theme_duotone_sea");
+
+    // Persisted immediately; a fresh app instance loads the saved theme
+    // (Monokai Pro was saved before the later toggles? No — every toggle
+    // saves, so the file holds the latest: DuoTone Dark).
     let settings = std::fs::read_to_string(config.join("settings.json")).unwrap();
     assert!(
-        settings.contains("\"everforest\""),
+        settings.contains("\"duotone-sea\""),
         "settings saved: {settings}"
     );
     drop(h);
@@ -745,59 +785,45 @@ fn theme_toggle_flips_and_persists() {
         .build_eframe(|cc| Glyph::new_with_config(cc, Some(path), Some(config.clone())));
     h2.set_pixels_per_point(1.0);
     settle(&mut h2, 100);
-    assert_eq!(h2.state().theme_name(), ThemeName::Everforest);
+    assert_eq!(h2.state().theme_name(), ThemeName::DuoToneSea);
 
-    key(&h2, eframe::egui::Key::D, true, true);
-    settle(&mut h2, 250);
-    save_png(&mut h2, "theme_dark_again");
-    assert_eq!(h2.state().theme_name(), ThemeName::Dark, "cycle wraps");
+    // The rotation wraps through all themes and returns to where it was.
+    for _ in 0..ThemeName::ALL.len() {
+        key(&h2, eframe::egui::Key::D, true, true);
+        settle(&mut h2, 120);
+    }
+    assert_eq!(
+        h2.state().theme_name(),
+        ThemeName::DuoToneSea,
+        "cycle wraps after visiting every theme"
+    );
+    save_png(&mut h2, "theme_after_cycle");
 }
 
 #[test]
-fn font_size_keys_scale_and_persist() {
+fn font_size_presets_step_and_persist() {
     let sample = sample_py();
     let (mut h, config) = harness_with_fresh_config(&sample, "fontsize");
-    let base = h.state().font_size();
+    assert_eq!(h.state().font_size(), 20.0, "default is Large");
 
-    key(&h, eframe::egui::Key::Equals, true, false);
+    // Down through the presets: Large -> Medium -> Small -> stays Small.
+    key(&h, eframe::egui::Key::Minus, true, false);
     frames(&mut h, 2);
-    assert_eq!(h.state().font_size(), base + 1.0);
+    assert_eq!(h.state().font_size(), 17.0, "Medium");
+    key(&h, eframe::egui::Key::Minus, true, false);
+    frames(&mut h, 2);
+    assert_eq!(h.state().font_size(), 14.0, "Small");
+    key(&h, eframe::egui::Key::Minus, true, false);
+    frames(&mut h, 2);
+    assert_eq!(h.state().font_size(), 14.0, "bottom of the range");
 
-    key(&h, eframe::egui::Key::Minus, true, false);
-    key(&h, eframe::egui::Key::Minus, true, false);
-    frames(&mut h, 2);
-    let after_shrink = h.state().font_size();
-    assert_eq!(after_shrink, base - 1.0);
-
-    // In/out must be perfectly symmetric: +2 then -2 returns to the same size.
-    key(&h, eframe::egui::Key::Equals, true, false);
-    key(&h, eframe::egui::Key::Equals, true, false);
-    frames(&mut h, 2);
-    key(&h, eframe::egui::Key::Minus, true, false);
-    key(&h, eframe::egui::Key::Minus, true, false);
-    frames(&mut h, 2);
-    assert_eq!(
-        h.state().font_size(),
-        after_shrink,
-        "font must return exactly to its pre-roundtrip size"
-    );
-    // Ctrl+Shift+= ('+') also zooms in.
+    // Back up: Small -> Medium -> Large; Ctrl+'+' works too.
     key(&h, eframe::egui::Key::Plus, true, false);
     frames(&mut h, 2);
-    assert_eq!(
-        h.state().font_size(),
-        after_shrink + 1.0,
-        "plus works as zoom-in too"
-    );
-
-    // Ctrl+Shift+- (underscore position) also zooms out, symmetric with '+'.
-    key(&h, eframe::egui::Key::Minus, true, true);
+    assert_eq!(h.state().font_size(), 17.0, "Medium again");
+    key(&h, eframe::egui::Key::Equals, true, false);
     frames(&mut h, 2);
-    assert_eq!(
-        h.state().font_size(),
-        after_shrink,
-        "shifted minus zooms out too"
-    );
+    assert_eq!(h.state().font_size(), 20.0, "Large again");
 
     let final_size = h.state().font_size();
     let settings = std::fs::read_to_string(config.join("settings.json")).unwrap();
@@ -805,7 +831,7 @@ fn font_size_keys_scale_and_persist() {
         settings.contains(&format!("{}", final_size)),
         "saved: {settings}"
     );
-    save_png(&mut h, "font_size");
+    save_png(&mut h, "font_size_large");
 }
 
 #[test]
@@ -866,8 +892,8 @@ fn palette_lists_commands_and_files() {
     frames(&mut h, 2);
     assert_eq!(
         h.state().theme_name(),
-        ThemeName::Light,
-        "palette ran the command"
+        ThemeName::Nord,
+        "palette ran the command (Everforest -> Nord)"
     );
     assert!(!h.state().palette_open());
 }
@@ -1062,7 +1088,7 @@ fn browser_workspace_mode_sets_workspace() {
 
 #[test]
 fn save_as_overlay_writes_the_typed_path() {
-    let sample = sample_py();
+    let _sample = sample_py();
     let dir = std::env::temp_dir().join("glyph-autotest");
     std::fs::create_dir_all(&dir).unwrap();
     let config = dir.join("saveas-config");

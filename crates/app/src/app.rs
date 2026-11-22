@@ -4,7 +4,7 @@ use crate::editor::{self, EditorState, FindMarker};
 use crate::highlight_worker::HighlightHandle;
 use crate::theme::{Theme, ThemeName};
 use crate::workspace_worker::WorkspaceWorker;
-use eframe::egui::{self, Color32, Frame, Key, Margin, Modifiers, Stroke, TextEdit};
+use eframe::egui::{self, Color32, Key, Modifiers, TextEdit};
 use glyph_core::buffer::Buffer;
 use glyph_core::fs;
 use glyph_core::highlight::lang_for_path;
@@ -24,6 +24,37 @@ const WS_SEARCH_MAX_FILE: u64 = 2 * 1024 * 1024;
 const WS_SEARCH_DEBOUNCE: Duration = Duration::from_millis(200);
 const OVERLAY_ANIM: f32 = 0.12; // seconds; soft fade + slide
 
+/// Three deliberate type sizes — no fiddly 27-step zoom. Large is the
+/// default: code should feel comfortable, not cramped.
+const FONT_PRESETS: [(f32, &str); 3] = [(14.0, "Small"), (17.0, "Medium"), (20.0, "Large")];
+const DEFAULT_FONT_SIZE: f32 = 20.0;
+
+fn preset_index(size: f32) -> usize {
+    let mut best = 0;
+    let mut best_diff = f32::MAX;
+    for (i, (preset, _)) in FONT_PRESETS.iter().enumerate() {
+        let diff = (preset - size).abs();
+        if diff < best_diff {
+            best_diff = diff;
+            best = i;
+        }
+    }
+    best
+}
+
+/// Only the three presets exist; anything else (old free-form sizes)
+/// lands on the default Large so the editor feels right.
+fn settings_font_size(settings: &Settings) -> f32 {
+    if FONT_PRESETS
+        .iter()
+        .any(|(preset, _)| (preset - settings.font_size).abs() < 0.1)
+    {
+        settings.font_size
+    } else {
+        DEFAULT_FONT_SIZE
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct Settings {
     theme: String,
@@ -37,8 +68,8 @@ struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            theme: "dark".into(),
-            font_size: 14.0,
+            theme: "everforest".into(),
+            font_size: DEFAULT_FONT_SIZE,
             file_pilot: None,
         }
     }
@@ -201,14 +232,29 @@ fn command_list() -> &'static [CommandDef] {
                 run: |glyph, ctx| glyph.toggle_theme(ctx),
             },
             CommandDef {
+                label: "Font size: Large (default)",
+                shortcut: "Ctrl+Plus",
+                run: |glyph, ctx| glyph.set_font_size(ctx, FONT_PRESETS[2].0),
+            },
+            CommandDef {
+                label: "Font size: Medium",
+                shortcut: "",
+                run: |glyph, ctx| glyph.set_font_size(ctx, FONT_PRESETS[1].0),
+            },
+            CommandDef {
+                label: "Font size: Small",
+                shortcut: "Ctrl+Minus",
+                run: |glyph, ctx| glyph.set_font_size(ctx, FONT_PRESETS[0].0),
+            },
+            CommandDef {
                 label: "Increase font size",
                 shortcut: "Ctrl+Plus",
-                run: |glyph, ctx| glyph.set_font_size(ctx, glyph.theme.font_size + 1.0),
+                run: |glyph, ctx| glyph.step_font(ctx, true),
             },
             CommandDef {
                 label: "Decrease font size",
                 shortcut: "Ctrl+Minus",
-                run: |glyph, ctx| glyph.set_font_size(ctx, glyph.theme.font_size - 1.0),
+                run: |glyph, ctx| glyph.step_font(ctx, false),
             },
             CommandDef {
                 label: "Find in file",
@@ -348,8 +394,8 @@ fn faded_backdrop(_theme: &Theme, base_alpha: f32, t: f32) -> Color32 {
     Color32::from_black_alpha((base_alpha * t) as u8)
 }
 
-/// One-line file row: parent directory dimmed, filename bright, head-
-/// truncated so rows never wrap into two lines.
+/// One-line file row: parent directory dimmed, filename bright, truncated
+/// to fit the available width so rows never wrap into two lines.
 fn file_row_text(
     display: &str,
     theme: &Theme,
@@ -379,6 +425,30 @@ fn file_row_text(
         egui::text::TextFormat::simple(theme.font_id(), name_color),
     );
     job
+}
+
+/// A selectable, single-line, truncated row with an accent pill when
+/// selected. `egui::Label::truncate` guarantees no wrapping regardless of
+/// font size; the pill is painted underneath first.
+fn selectable_row(
+    ui: &mut egui::Ui,
+    job: egui::text::LayoutJob,
+    selected: bool,
+    accent_soft: Color32,
+) -> egui::Response {
+    let row_h = ui.spacing().interact_size.y.max(22.0);
+    let start = ui.next_widget_position();
+    let full = egui::Rect::from_min_size(start, egui::vec2(ui.available_width(), row_h));
+    if selected {
+        ui.painter()
+            .rect_filled(full.shrink2(egui::vec2(0.0, 2.0)), 6.0, accent_soft);
+    }
+    ui.add(egui::Label::new(job).truncate().sense(egui::Sense::click()))
+}
+
+/// The selection pill color used by list rows (soft accent).
+fn row_accent(theme: &Theme) -> Color32 {
+    Color32::from_rgba_unmultiplied(theme.accent.r(), theme.accent.g(), theme.accent.b(), 48)
 }
 
 /// Keep the tail (the significant end of a path), prefix with an ellipsis.
@@ -444,12 +514,10 @@ impl Glyph {
         #[cfg(not(test))]
         migrate_old_config(settings_dir.as_deref());
         let settings = load_settings(settings_dir.as_deref());
-        let mut theme = match ThemeName::parse(&settings.theme) {
-            Some(ThemeName::Light) => Theme::light(settings.font_size),
-            Some(ThemeName::Everforest) => Theme::everforest(settings.font_size),
-            _ => Theme::dark(settings.font_size),
-        };
-        theme = theme.with_font_size(settings.font_size);
+        let size = settings_font_size(&settings);
+        let name = ThemeName::parse(&settings.theme).unwrap_or(ThemeName::Everforest);
+        let mut theme = Theme::new(name, size);
+        theme = theme.with_font_size(size);
         theme.install(&cc.egui_ctx);
         // Ctrl+= / Ctrl+- drive OUR font size; egui's built-in browser-style
         // screen zoom must not double-fire on the same keys.
@@ -523,11 +591,7 @@ impl Glyph {
 
     fn toggle_theme(&mut self, ctx: &egui::Context) {
         let font_size = self.theme.font_size;
-        self.theme = match self.theme.name {
-            ThemeName::Dark => Theme::light(font_size),
-            ThemeName::Light => Theme::everforest(font_size),
-            ThemeName::Everforest => Theme::dark(font_size),
-        };
+        self.theme = Theme::new(self.theme.name.next(), font_size);
         // Fonts don't change with the mood — colors only. Re-running
         // set_fonts would rebuild the atlas under live galleys.
         self.theme.install_colors(ctx);
@@ -545,6 +609,17 @@ impl Glyph {
         self.theme.install(ctx);
         editor::clear_galleys(&mut self.editor);
         save_settings(self);
+    }
+
+    /// Step between the three type presets (Ctrl+= / Ctrl+-).
+    fn step_font(&mut self, ctx: &egui::Context, larger: bool) {
+        let idx = preset_index(self.theme.font_size);
+        let next = if larger {
+            (idx + 1).min(FONT_PRESETS.len() - 1)
+        } else {
+            idx.saturating_sub(1)
+        };
+        self.set_font_size(ctx, FONT_PRESETS[next].0);
     }
 
     fn request_highlight(&mut self, immediate: bool) {
@@ -878,11 +953,7 @@ impl Glyph {
         let dir_display = clean_path_display(&self.browser.dir);
         let mut clicked: Option<usize> = None;
 
-        let frame = Frame::NONE
-            .fill(self.theme.bg)
-            .stroke(Stroke::new(1.0, self.theme.hairline))
-            .corner_radius(8)
-            .inner_margin(Margin::same(16));
+        let frame = self.theme.modal_frame();
         centered_modal("glyph-browser", 1.0)
             .backdrop_color(faded_backdrop(&self.theme, 150.0, 1.0))
             .frame(frame)
@@ -1094,11 +1165,7 @@ impl Glyph {
         let t = self.palette_anim_t();
         let mut clicked: Option<usize> = None;
 
-        let frame = Frame::NONE
-            .fill(self.theme.bg)
-            .stroke(Stroke::new(1.0, self.theme.hairline))
-            .corner_radius(8)
-            .inner_margin(Margin::same(16));
+        let frame = self.theme.modal_frame();
         centered_modal("glyph-palette", t)
             .backdrop_color(faded_backdrop(&self.theme, 150.0, t))
             .frame(frame)
@@ -1125,6 +1192,7 @@ impl Glyph {
                             .color(self.theme.muted),
                     );
                 } else {
+                    let accent_soft = row_accent(&self.theme);
                     egui::ScrollArea::vertical()
                         .max_height(420.0)
                         .show(ui, |ui| {
@@ -1132,25 +1200,8 @@ impl Glyph {
                                 let selected = index == self.palette.selected;
                                 let mut row_clicked = false;
                                 ui.horizontal(|ui| {
-                                    let text = match entry {
-                                        PaletteEntry::Command { .. } => egui::WidgetText::from(
-                                            egui::RichText::new(entry.label())
-                                                .font(self.theme.font_id())
-                                                .color(if selected {
-                                                    self.theme.fg
-                                                } else {
-                                                    self.theme.fg
-                                                }),
-                                        ),
-                                        PaletteEntry::File(file) => {
-                                            file_row_text(&file.display, &self.theme, selected, 62)
-                                                .into()
-                                        }
-                                    };
-                                    let response = ui.selectable_label(selected, text);
-                                    if response.clicked() {
-                                        row_clicked = true;
-                                    }
+                                    // Hint first so the row label truncates
+                                    // against the remaining width.
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
@@ -1161,6 +1212,35 @@ impl Glyph {
                                             );
                                         },
                                     );
+                                    let char_w =
+                                        ui.fonts_mut(|f| f.glyph_width(&self.theme.font_id(), 'M'));
+                                    let budget = ((ui.available_width() / char_w).floor() as usize)
+                                        .saturating_sub(2)
+                                        .max(12);
+                                    let job = match entry {
+                                        PaletteEntry::Command { .. } => {
+                                            let mut job = egui::text::LayoutJob::default();
+                                            job.append(
+                                                &entry.label(),
+                                                0.0,
+                                                egui::text::TextFormat::simple(
+                                                    self.theme.font_id(),
+                                                    self.theme.fg,
+                                                ),
+                                            );
+                                            job
+                                        }
+                                        PaletteEntry::File(file) => file_row_text(
+                                            &file.display,
+                                            &self.theme,
+                                            selected,
+                                            budget,
+                                        ),
+                                    };
+                                    let response = selectable_row(ui, job, selected, accent_soft);
+                                    if response.clicked() {
+                                        row_clicked = true;
+                                    }
                                 });
                                 if row_clicked {
                                     clicked = Some(index);
@@ -1541,11 +1621,7 @@ impl Glyph {
         let focus = self.search.focus;
         self.search.focus = false;
 
-        let frame = Frame::NONE
-            .fill(self.theme.bg)
-            .stroke(Stroke::new(1.0, self.theme.hairline))
-            .corner_radius(8)
-            .inner_margin(Margin::same(16));
+        let frame = self.theme.modal_frame();
         top_right_modal("glyph-find", self.search.anim_t())
             .backdrop_color(faded_backdrop(&self.theme, 120.0, self.search.anim_t()))
             .frame(frame)
@@ -1580,11 +1656,7 @@ impl Glyph {
         let focus = self.search.focus;
         self.search.focus = false;
 
-        let frame = Frame::NONE
-            .fill(self.theme.bg)
-            .stroke(Stroke::new(1.0, self.theme.hairline))
-            .corner_radius(8)
-            .inner_margin(Margin::same(16));
+        let frame = self.theme.modal_frame();
         top_right_modal("glyph-replace", self.search.anim_t())
             .backdrop_color(faded_backdrop(&self.theme, 120.0, self.search.anim_t()))
             .frame(frame)
@@ -1629,11 +1701,7 @@ impl Glyph {
     fn show_goto_overlay(&mut self, ctx: &egui::Context) {
         let focus = self.search.focus;
         self.search.focus = false;
-        let frame = Frame::NONE
-            .fill(self.theme.bg)
-            .stroke(Stroke::new(1.0, self.theme.hairline))
-            .corner_radius(8)
-            .inner_margin(Margin::same(16));
+        let frame = self.theme.modal_frame();
         top_right_modal("glyph-goto", self.search.anim_t())
             .backdrop_color(faded_backdrop(&self.theme, 120.0, self.search.anim_t()))
             .frame(frame)
@@ -1666,11 +1734,7 @@ impl Glyph {
         } else {
             format!("{results} result(s), capped at {WS_SEARCH_MAX_MATCHES}")
         };
-        let frame = Frame::NONE
-            .fill(self.theme.bg)
-            .stroke(Stroke::new(1.0, self.theme.hairline))
-            .corner_radius(8)
-            .inner_margin(Margin::same(16));
+        let frame = self.theme.modal_frame();
         centered_modal("glyph-ws-search", self.search.anim_t())
             .backdrop_color(faded_backdrop(&self.theme, 150.0, self.search.anim_t()))
             .frame(frame)
@@ -1824,11 +1888,7 @@ impl Glyph {
         }
 
         let mut chosen = None;
-        let frame = Frame::NONE
-            .fill(self.theme.bg)
-            .stroke(Stroke::new(1.0, self.theme.hairline))
-            .corner_radius(8)
-            .inner_margin(Margin::same(16));
+        let frame = self.theme.modal_frame();
         egui::Modal::new(egui::Id::new("glyph-file-switcher"))
             .backdrop_color(Color32::from_black_alpha(150))
             .frame(frame)
@@ -1865,11 +1925,18 @@ impl Glyph {
                 } else if matches.is_empty() {
                     ui.label(egui::RichText::new("No matching files").color(self.theme.muted));
                 } else {
+                    let accent_soft = row_accent(&self.theme);
+                    let char_w = ui.fonts_mut(|f| f.glyph_width(&self.theme.font_id(), 'M'));
+                    let budget = ((ui.available_width() / char_w).floor() as usize)
+                        .saturating_sub(3)
+                        .max(16);
                     for (index, file) in matches.iter().enumerate() {
                         let selected = index == self.switcher.selected;
-                        let response = ui.selectable_label(
+                        let response = selectable_row(
+                            ui,
+                            file_row_text(&file.display, &self.theme, selected, budget),
                             selected,
-                            file_row_text(&file.display, &self.theme, selected, 64),
+                            accent_soft,
                         );
                         if response.clicked() {
                             chosen = Some(file.path.clone());
@@ -1948,11 +2015,7 @@ impl Glyph {
         }
         let focus = self.save_as.focus;
         self.save_as.focus = false;
-        let frame = Frame::NONE
-            .fill(self.theme.bg)
-            .stroke(Stroke::new(1.0, self.theme.hairline))
-            .corner_radius(8)
-            .inner_margin(Margin::same(16));
+        let frame = self.theme.modal_frame();
         top_right_modal("glyph-save-as", 1.0)
             .backdrop_color(faded_backdrop(&self.theme, 120.0, 1.0))
             .frame(frame)
@@ -2021,8 +2084,17 @@ impl Glyph {
     fn status_strip(&self, ui: &mut egui::Ui) {
         let (line, col) = self.buffer.line_col(self.editor.cursor.head);
         egui::Panel::bottom("status")
-            .exact_size(22.0)
-            .frame(egui::Frame::NONE.fill(self.theme.bg))
+            .exact_size(26.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(self.theme.bg)
+                    .inner_margin(egui::Margin {
+                        left: 16,
+                        right: 16,
+                        top: 0,
+                        bottom: 0,
+                    }),
+            )
             .show(ui, |ui| {
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     let muted = |s: String| egui::RichText::new(s).small().color(self.theme.muted);
@@ -2038,7 +2110,7 @@ impl Glyph {
                     ui.label(muted(format!("{} lines", self.buffer.line_count())));
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(muted("glyph 0.6.0".to_string()));
+                        ui.label(muted(format!("{} · glyph 0.6.0", self.theme.name.label())));
                     });
                 });
             });
@@ -2222,10 +2294,10 @@ impl eframe::App for Glyph {
                 )
             });
         if zoom_in {
-            self.set_font_size(ui.ctx(), self.theme.font_size + 1.0);
+            self.step_font(ui.ctx(), true);
         }
         if zoom_out {
-            self.set_font_size(ui.ctx(), self.theme.font_size - 1.0);
+            self.step_font(ui.ctx(), false);
         }
         if ui.input_mut(|i| {
             i.consume_key(
