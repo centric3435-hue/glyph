@@ -142,6 +142,133 @@ struct WsMatch {
     snippet: String,
 }
 
+/// Ctrl+Shift+P: commands and files in one box.
+#[derive(Default)]
+struct PaletteState {
+    open: bool,
+    query: String,
+    selected: usize,
+    focus: bool,
+}
+
+struct CommandDef {
+    label: &'static str,
+    shortcut: &'static str,
+    run: fn(&mut Hush, &egui::Context),
+}
+
+fn command_list() -> Vec<CommandDef> {
+    vec![
+        CommandDef {
+            label: "Toggle theme",
+            shortcut: "Ctrl+Shift+D",
+            run: |hush, ctx| hush.toggle_theme(ctx),
+        },
+        CommandDef {
+            label: "Increase font size",
+            shortcut: "Ctrl+Plus",
+            run: |hush, ctx| hush.set_font_size(ctx, hush.theme.font_size + 1.0),
+        },
+        CommandDef {
+            label: "Decrease font size",
+            shortcut: "Ctrl+Minus",
+            run: |hush, ctx| hush.set_font_size(ctx, hush.theme.font_size - 1.0),
+        },
+        CommandDef {
+            label: "Find in file",
+            shortcut: "Ctrl+F",
+            run: |hush, _ctx| {
+                hush.switcher.open = false;
+                hush.search.open_find();
+            },
+        },
+        CommandDef {
+            label: "Replace",
+            shortcut: "Ctrl+H",
+            run: |hush, _ctx| {
+                hush.switcher.open = false;
+                hush.search.open_replace();
+            },
+        },
+        CommandDef {
+            label: "Go to line",
+            shortcut: "Ctrl+G",
+            run: |hush, _ctx| {
+                hush.switcher.open = false;
+                hush.search.open_goto();
+            },
+        },
+        CommandDef {
+            label: "Search workspace",
+            shortcut: "Ctrl+Shift+F",
+            run: |hush, _ctx| {
+                hush.switcher.open = false;
+                hush.search.open_ws();
+            },
+        },
+        CommandDef {
+            label: "Find file in workspace",
+            shortcut: "Ctrl+P",
+            run: |hush, _ctx| hush.open_switcher(),
+        },
+        CommandDef {
+            label: "Save file",
+            shortcut: "Ctrl+S",
+            run: |hush, _ctx| hush.save(),
+        },
+        CommandDef {
+            label: "Open file…",
+            shortcut: "Ctrl+O",
+            run: |hush, _ctx| hush.pick_file(),
+        },
+        CommandDef {
+            label: "Open workspace…",
+            shortcut: "Ctrl+Shift+O",
+            run: |hush, _ctx| hush.pick_workspace(),
+        },
+    ]
+}
+
+#[derive(Clone)]
+enum PaletteEntry {
+    Command { index: usize, score: i64 },
+    File(FileMatch),
+}
+
+impl PaletteEntry {
+    fn label(&self) -> String {
+        match self {
+            PaletteEntry::Command { index, .. } => command_list()[*index].label.to_string(),
+            PaletteEntry::File(f) => f.display.clone(),
+        }
+    }
+
+    fn hint(&self) -> &'static str {
+        match self {
+            PaletteEntry::Command { index, .. } => command_list()[*index].shortcut,
+            PaletteEntry::File(_) => "file",
+        }
+    }
+
+    fn score(&self) -> i64 {
+        match self {
+            PaletteEntry::Command { score, .. } => *score,
+            PaletteEntry::File(f) => f.score,
+        }
+    }
+}
+
+/// What the editor was doing when the app last closed.
+#[derive(Serialize, Deserialize, Default, Clone, Debug)]
+struct Session {
+    #[serde(default)]
+    file: Option<String>,
+    #[serde(default)]
+    caret: u64,
+    #[serde(default)]
+    workspace: Option<String>,
+}
+
 enum SearchKey {
     Close,
     Next,
@@ -192,6 +319,7 @@ pub struct Hush {
     recent: Vec<RecentEntry>,
     switcher: SwitcherState,
     search: SearchState,
+    palette: PaletteState,
     /// Test override for where settings/recent live (None → user config dir).
     settings_dir: Option<PathBuf>,
     error: Option<String>,
@@ -241,12 +369,31 @@ impl Hush {
             recent: load_recent_in(settings_dir.as_deref()),
             switcher: SwitcherState::default(),
             search: SearchState::default(),
-            settings_dir,
+            palette: PaletteState::default(),
+            settings_dir: settings_dir.clone(),
             error,
         };
         app.request_highlight(true);
         if let Some(path) = initial_path {
             app.record_open(&path);
+        } else {
+            // No CLI argument: restore the last session — workspace, file
+            // and caret. Silent: no dialogs, no switcher popping up.
+            let session = load_session(settings_dir.as_deref());
+            if let Some(workspace) = session.workspace.clone() {
+                let root = PathBuf::from(&workspace);
+                if root.is_dir() {
+                    app.set_workspace(root);
+                }
+            }
+            if let Some(file) = session.file.clone() {
+                let path = PathBuf::from(&file);
+                if path.is_file() {
+                    app.open_file(path);
+                }
+            }
+            let caret = session.caret as usize;
+            app.editor.goto_char(caret.min(app.buffer.len_chars()));
         }
         app
     }
@@ -314,6 +461,7 @@ impl Hush {
                 self.error = None;
                 self.request_highlight(true);
                 self.record_open(&path);
+                save_session(self);
             }
             Err(e) => self.error = Some(format!("couldn't open {}: {e}", path.display())),
         }
@@ -332,24 +480,18 @@ impl Hush {
             return;
         }
         if let Some(root) = rfd::FileDialog::new().pick_folder() {
-            self.open_workspace(root);
+            self.set_workspace(root);
+            self.open_switcher();
         }
     }
 
-    fn open_workspace(&mut self, root: PathBuf) {
-        if self.buffer.dirty() {
-            self.error =
-                Some("Unsaved changes — save with Ctrl+S before switching workspace".into());
-            return;
-        }
+    /// Start indexing a workspace silently (restore, or via pick_workspace).
+    fn set_workspace(&mut self, root: PathBuf) {
         self.workspace_root = Some(root.clone());
         self.workspace = None;
         self.workspace_error = None;
         self.workspace_worker.scan(root);
-        self.switcher.open = true;
-        self.switcher.query.clear();
-        self.switcher.selected = 0;
-        self.switcher.focus_query = true;
+        save_session(self);
     }
 
     fn open_switcher(&mut self) {
@@ -357,6 +499,224 @@ impl Hush {
         self.switcher.query.clear();
         self.switcher.selected = 0;
         self.switcher.focus_query = true;
+    }
+
+    // ---- command palette ----------------------------------------------------
+
+    fn open_palette(&mut self) {
+        self.switcher.open = false;
+        self.search.close_all();
+        self.palette.open = true;
+        self.palette.query.clear();
+        self.palette.selected = 0;
+        self.palette.focus = true;
+    }
+
+    /// Combined command + file entries for the current palette query.
+    fn palette_entries(&self) -> Vec<PaletteEntry> {
+        let q = self.palette.query.trim();
+        let mut entries: Vec<PaletteEntry> = command_list()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, command)| {
+                hush_core::workspace::fuzzy_score(command.label, q)
+                    .map(|score| PaletteEntry::Command { index, score })
+            })
+            .collect();
+        if let Some(index) = self.workspace.as_ref() {
+            for file in index.search(q, &self.recent, unix_now(), SWITCHER_LIMIT) {
+                entries.push(PaletteEntry::File(file));
+            }
+        }
+        if q.is_empty() {
+            // No query: commands in fixed order, recent files first.
+            entries.sort_by_key(|entry| match entry {
+                PaletteEntry::Command { index, .. } => *index as i64,
+                PaletteEntry::File(_) => -1,
+            });
+        } else {
+            entries.sort_by(|a, b| {
+                b.score()
+                    .cmp(&a.score())
+                    .then_with(|| a.label().cmp(&b.label()))
+            });
+        }
+        entries.truncate(SWITCHER_LIMIT.max(8));
+        entries
+    }
+
+    /// Handle palette navigation. Returns true when a command/file was run.
+    fn update_palette(&mut self, ui: &mut egui::Ui) -> bool {
+        if !self.palette.open {
+            return false;
+        }
+        let escape = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        if escape {
+            ui.input_mut(|i| {
+                let modifiers = i.modifiers;
+                i.consume_key(modifiers, Key::Escape)
+            });
+            self.palette.open = false;
+            return false;
+        }
+        let down = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown));
+        let up = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp));
+        let enter = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+
+        let count = self.palette_entries().len();
+        self.palette.selected = if count == 0 {
+            0
+        } else {
+            self.palette.selected.min(count - 1)
+        };
+        if down && count > 0 {
+            self.palette.selected = (self.palette.selected + 1) % count;
+        }
+        if up && count > 0 {
+            self.palette.selected = (self.palette.selected + count - 1) % count;
+        }
+        if !enter || count == 0 {
+            return false;
+        }
+        self.palette.open = false;
+        match self.palette_entries().get(self.palette.selected) {
+            Some(PaletteEntry::Command { index, .. }) => {
+                let command = &command_list()[*index];
+                let run = command.run;
+                run(self, ui.ctx());
+                true
+            }
+            Some(PaletteEntry::File(file)) => {
+                let path = file.path.clone();
+                self.open_file(path);
+                true
+            }
+            None => false,
+        }
+    }
+
+    #[allow(deprecated)]
+    fn show_palette(&mut self, ctx: &egui::Context) {
+        if !self.palette.open {
+            return;
+        }
+        let entries = self.palette_entries();
+        self.palette.selected = if entries.is_empty() {
+            0
+        } else {
+            self.palette.selected.min(entries.len() - 1)
+        };
+        let focus = self.palette.focus;
+        self.palette.focus = false;
+        let t = self.palette_anim_t();
+        let mut clicked: Option<usize> = None;
+
+        let frame = Frame::NONE
+            .fill(self.theme.bg)
+            .stroke(Stroke::new(1.0, self.theme.hairline))
+            .corner_radius(8)
+            .inner_margin(Margin::same(16));
+        centered_modal("hush-palette", t)
+            .backdrop_color(faded_backdrop(&self.theme, 150.0, t))
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_width(620.0);
+                ui.label(
+                    egui::RichText::new("Command palette")
+                        .small()
+                        .color(self.theme.muted),
+                );
+                ui.add_space(8.0);
+                Self::labeled_input(
+                    ui,
+                    &self.theme,
+                    "hush-palette-query",
+                    &mut self.palette.query,
+                    "Type a command or file name…",
+                    focus,
+                );
+                ui.add_space(8.0);
+                if entries.is_empty() {
+                    ui.label(
+                        egui::RichText::new("No matching commands or files")
+                            .color(self.theme.muted),
+                    );
+                } else {
+                    egui::ScrollArea::vertical()
+                        .max_height(420.0)
+                        .show(ui, |ui| {
+                            for (index, entry) in entries.iter().enumerate() {
+                                let selected = index == self.palette.selected;
+                                let mut row_clicked = false;
+                                ui.horizontal(|ui| {
+                                    let response = ui.selectable_label(
+                                        selected,
+                                        egui::RichText::new(entry.label())
+                                            .font(self.theme.font_id())
+                                            .color(if selected {
+                                                self.theme.fg
+                                            } else {
+                                                self.theme.muted
+                                            }),
+                                    );
+                                    if response.clicked() {
+                                        row_clicked = true;
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new(entry.hint())
+                                                    .small()
+                                                    .color(self.theme.muted),
+                                            );
+                                        },
+                                    );
+                                });
+                                if row_clicked {
+                                    clicked = Some(index);
+                                }
+                            }
+                        });
+                }
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("↑↓ select   ↵ run    esc close")
+                        .small()
+                        .color(self.theme.muted),
+                );
+            });
+
+        if let Some(index) = clicked {
+            self.palette.selected = index;
+            self.palette.open = false;
+            self.run_selected_palette_entry(ctx);
+        }
+    }
+
+    /// Execute the currently selected palette entry (Enter or click).
+    fn run_selected_palette_entry(&mut self, ctx: &egui::Context) {
+        enum PaletteAction {
+            Run(fn(&mut Hush, &egui::Context)),
+            Open(PathBuf),
+        }
+        let entries = self.palette_entries();
+        let Some(entry) = entries.get(self.palette.selected) else {
+            return;
+        };
+        let action = match entry {
+            PaletteEntry::Command { index, .. } => PaletteAction::Run(command_list()[*index].run),
+            PaletteEntry::File(file) => PaletteAction::Open(file.path.clone()),
+        };
+        self.palette.open = false;
+        match action {
+            PaletteAction::Run(run) => run(self, ctx),
+            PaletteAction::Open(path) => self.open_file(path),
+        }
+    }
+
+    fn palette_anim_t(&self) -> f32 {
+        1.0 // the palette opens on demand; entrance handled like search overlays
     }
 
     // ---- search overlays ----------------------------------------------------
@@ -1045,6 +1405,7 @@ impl Hush {
                 self.error = None;
                 self.record_open(&path);
                 self.request_highlight(true);
+                save_session(self);
             }
             Err(e) => {
                 self.error = Some(format!("couldn't save: {e}"));
@@ -1094,11 +1455,13 @@ impl Hush {
         self.buffer.line_col(self.editor.cursor_head())
     }
 
+    #[cfg(test)]
     pub(crate) fn selection(&self) -> (usize, usize) {
         self.editor.cursor.range()
     }
 
     /// Selection endpoints as (line, col) pairs: (anchor, head).
+    #[cfg(test)]
     pub(crate) fn selection_line_col(&self) -> ((usize, usize), (usize, usize)) {
         let (a, b) = self.editor.cursor.range();
         (self.buffer.line_col(a), self.buffer.line_col(b))
@@ -1108,6 +1471,21 @@ impl Hush {
     pub(crate) fn set_find_query(&mut self, query: &str) {
         self.search.query = query.to_string();
         self.search.followed_query.clear();
+    }
+
+    pub(crate) fn palette_open(&self) -> bool {
+        self.palette.open
+    }
+
+    pub(crate) fn palette_results(&self) -> Vec<String> {
+        self.palette_entries()
+            .into_iter()
+            .map(|e| e.label())
+            .collect()
+    }
+
+    pub(crate) fn save_session_for_test(&mut self) {
+        save_session(self);
     }
 
     pub(crate) fn line_count(&self) -> usize {
@@ -1153,7 +1531,8 @@ impl Hush {
     }
 
     pub(crate) fn start_workspace_for_test(&mut self, root: PathBuf) {
-        self.open_workspace(root);
+        self.set_workspace(root);
+        self.open_switcher();
     }
 
     pub(crate) fn workspace_ready(&self) -> bool {
@@ -1243,9 +1622,20 @@ impl eframe::App for Hush {
         }
         if !self.switcher.open
             && !self.search.any_open()
-            && ui.input(|i| i.modifiers.ctrl && i.key_pressed(Key::P))
+            && !self.palette.open
+            && ui.input(|i| i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(Key::P))
         {
             self.open_switcher();
+        }
+        // Command palette: checked before the lenient Ctrl+P arm so
+        // Ctrl+Shift+P is never swallowed by it.
+        {
+            let mods = ui.input(|i| i.modifiers);
+            if mods.ctrl && mods.shift {
+                if ui.input_mut(|i| i.consume_key(shift_ctrl, Key::P)) {
+                    self.open_palette();
+                }
+            }
         }
 
         // Workspace search debounce: (re)run once typing pauses.
@@ -1265,6 +1655,7 @@ impl eframe::App for Hush {
         }
 
         self.update_search(ui);
+        self.update_palette(ui);
 
         if let Some(result) = self.workspace_worker.poll() {
             match result {
@@ -1284,7 +1675,7 @@ impl eframe::App for Hush {
         }
 
         self.status_strip(ui);
-        let overlay_open = self.switcher.open || self.search.any_open();
+        let overlay_open = self.switcher.open || self.palette.open || self.search.any_open();
         let find_markers = self.find_markers();
 
         let interaction = egui::CentralPanel::default()
@@ -1314,6 +1705,7 @@ impl eframe::App for Hush {
         {
             self.last_edit = None;
             self.request_highlight(false);
+            save_session(self); // caret may have moved while typing
         }
 
         // Fresh spans from the worker?
@@ -1326,6 +1718,7 @@ impl eframe::App for Hush {
             self.open_file(path);
         }
         self.show_search_overlays(ui.ctx());
+        self.show_palette(ui.ctx());
 
         // Errors float bottom-right, quiet.
         if let Some(err) = &self.error {
@@ -1382,6 +1775,36 @@ fn save_settings(app: &Hush) {
     }
     if let Ok(json) = serde_json::to_string_pretty(&settings) {
         let _ = fs::save_atomic(&root.join("settings.json"), &json);
+    }
+}
+
+fn load_session(settings_dir: Option<&Path>) -> Session {
+    let Some(root) = config_root(settings_dir) else {
+        return Session::default();
+    };
+    let Ok(bytes) = std::fs::read(root.join("session.json")) else {
+        return Session::default();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+fn save_session(app: &Hush) {
+    let Some(root) = config_root(app.settings_dir.as_deref()) else {
+        return;
+    };
+    let session = Session {
+        file: app.buffer.path().map(|p| p.to_string_lossy().into_owned()),
+        caret: app.editor.cursor_head() as u64,
+        workspace: app
+            .workspace_root
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+    };
+    if std::fs::create_dir_all(&root).is_err() {
+        return;
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&session) {
+        let _ = fs::save_atomic(&root.join("session.json"), &json);
     }
 }
 

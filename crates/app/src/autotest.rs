@@ -799,3 +799,124 @@ fn overlay_entrance_reaches_full_opacity() {
     settle(&mut h, 250);
     save_png(&mut h, "overlay_settled");
 }
+
+// ---- M6: command palette + session restore -----------------------------------
+
+#[test]
+fn palette_lists_commands_and_files() {
+    let sample = sample_py();
+    let (mut h, _config) = harness_with_fresh_config(&sample, "palette");
+    let original = h.state().buffer_text();
+
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("alpha.rs"), "fn alpha() {}\n").unwrap();
+    h.state_mut()
+        .start_workspace_for_test(workspace.path().to_path_buf());
+    settle(&mut h, 100);
+    assert!(h.state().workspace_ready());
+
+    key(&h, eframe::egui::Key::P, true, true);
+    frames(&mut h, 2);
+
+    // No query: commands listed first, recent/known files after.
+    let results = h.state().palette_results();
+    assert!(
+        results.iter().any(|r| r.contains("Toggle theme")),
+        "commands listed: {results:?}"
+    );
+
+    // Query for a command; query text must never touch the editor.
+    for c in "toggle".chars() {
+        h.event(eframe::egui::Event::Text(c.to_string()));
+        h.step();
+    }
+    let results = h.state().palette_results();
+    assert_eq!(
+        results[0], "Toggle theme",
+        "command ranked first: {results:?}"
+    );
+    assert_eq!(
+        h.state().buffer_text(),
+        original,
+        "palette input is not the editor"
+    );
+    save_png(&mut h, "palette");
+
+    // Enter executes the selected command.
+    key(&h, eframe::egui::Key::Enter, false, false);
+    frames(&mut h, 2);
+    assert_eq!(
+        h.state().theme_name(),
+        ThemeName::Light,
+        "palette ran the command"
+    );
+    assert!(!h.state().palette_open());
+}
+
+#[test]
+fn session_restore_reopens_file_and_caret() {
+    let sample = sample_py();
+    let dir = std::env::temp_dir().join("hush-autotest");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("session_restore.py");
+    std::fs::write(&file, &sample).unwrap();
+    let config = dir.join("session-config");
+    let _ = std::fs::remove_dir_all(&config);
+    std::fs::create_dir_all(&config).unwrap();
+
+    // Session 1: open, move the caret somewhere distinctive, persist.
+    {
+        let mut h = Harness::builder()
+            .with_size(eframe::egui::vec2(900.0, 600.0))
+            .build_eframe(|cc| Hush::new_with_config(cc, Some(file.clone()), Some(config.clone())));
+        h.set_pixels_per_point(1.0);
+        settle(&mut h, 100);
+        click(&mut h, 7, 6); // inside "RATIO = 0.75"
+        frames(&mut h, 2);
+        h.state_mut().save_session_for_test();
+    }
+
+    // Session 2: no CLI path — restore from the session file.
+    let mut h2 = Harness::builder()
+        .with_size(eframe::egui::vec2(900.0, 600.0))
+        .build_eframe(|cc| Hush::new_with_config(cc, None, Some(config.clone())));
+    h2.set_pixels_per_point(1.0);
+    settle(&mut h2, 100);
+
+    let expected = file.clone();
+    assert_eq!(
+        h2.state().current_path().unwrap(),
+        expected,
+        "file restored"
+    );
+    assert_eq!(h2.state().line_col(), (7, 6), "caret restored");
+    save_png(&mut h2, "session_restore");
+}
+
+#[test]
+fn session_restore_reopens_workspace_silently() {
+    let sample = sample_py();
+    let (mut h, config) = harness_with_fresh_config(&sample, "ws_restore");
+    let workspace = tempfile::tempdir().unwrap();
+    h.state_mut()
+        .start_workspace_for_test(workspace.path().to_path_buf());
+    settle(&mut h, 100);
+    assert!(h.state().switcher_open(), "manual open shows the switcher");
+    key(&h, eframe::egui::Key::Escape, false, false);
+    frames(&mut h, 2);
+    h.state_mut().save_session_for_test();
+    drop(h);
+
+    let mut h2 = Harness::builder()
+        .with_size(eframe::egui::vec2(900.0, 600.0))
+        .build_eframe(|cc| Hush::new_with_config(cc, None, Some(config)));
+    h2.set_pixels_per_point(1.0);
+    settle(&mut h2, 200);
+
+    assert!(
+        h2.state().workspace_ready(),
+        "workspace re-indexed on restore"
+    );
+    assert!(!h2.state().switcher_open(), "restore must not pop overlays");
+    save_png(&mut h2, "ws_restore");
+}

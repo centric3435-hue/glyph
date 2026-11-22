@@ -162,7 +162,7 @@ fn is_noisy_dir(entry: &DirEntry) -> bool {
 /// Subsequence fuzzy score. Rewards word starts and consecutive matches,
 /// penalizes gaps, and matches case-insensitively without allocating per
 /// candidate beyond small character buffers.
-fn fuzzy_score(candidate: &str, query: &str) -> Option<i64> {
+pub fn fuzzy_score(candidate: &str, query: &str) -> Option<i64> {
     let query: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
     if query.is_empty() {
         return Some(0);
