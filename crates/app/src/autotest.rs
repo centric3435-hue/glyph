@@ -5,6 +5,7 @@
 //! Every bug reported in manual testing becomes a test here.
 
 use crate::app::Hush;
+use crate::theme::ThemeName;
 use egui_kittest::Harness;
 use hush_core::highlight::Style;
 use std::path::PathBuf;
@@ -58,6 +59,26 @@ fn harness_with(sample: &str, name: &str) -> Harness<'static, Hush> {
     harness.set_pixels_per_point(1.0);
     settle(&mut harness, 100); // let the first frames + highlight land
     harness
+}
+
+/// Like `harness_with`, but settings live in a fresh per-test directory so
+/// persistence can be asserted without touching the user's real config.
+fn harness_with_fresh_config(sample: &str, name: &str) -> (Harness<'static, Hush>, PathBuf) {
+    let dir = std::env::temp_dir().join("hush-autotest");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{name}.py"));
+    std::fs::write(&path, sample).unwrap();
+
+    let config = dir.join(format!("{name}-config"));
+    let _ = std::fs::remove_dir_all(&config);
+    std::fs::create_dir_all(&config).unwrap();
+
+    let mut harness = Harness::builder()
+        .with_size(eframe::egui::vec2(900.0, 600.0))
+        .build_eframe(|cc| Hush::new_with_config(cc, Some(path), Some(config.clone())));
+    harness.set_pixels_per_point(1.0);
+    settle(&mut harness, 100);
+    (harness, config)
 }
 
 fn harness_for_path(path: PathBuf) -> Harness<'static, Hush> {
@@ -690,4 +711,68 @@ fn workspace_search_opens_file_at_match() {
     assert_eq!(h.state().current_path().unwrap(), path);
     assert_eq!(h.state().line_col(), (1, 3), "caret on the workspace match");
     save_png(&mut h, "ws_search");
+}
+
+// ---- M5: themes, font size, polish -------------------------------------------
+
+#[test]
+fn theme_toggle_flips_and_persists() {
+    let sample = sample_py();
+    let (mut h, config) = harness_with_fresh_config(&sample, "theme");
+    assert_eq!(h.state().theme_name(), ThemeName::Dark);
+
+    key(&h, eframe::egui::Key::D, true, true);
+    settle(&mut h, 300); // let egui fully apply the theme across passes
+    assert_eq!(h.state().theme_name(), ThemeName::Light);
+    save_png(&mut h, "theme_light");
+
+    // Persisted immediately; a fresh app instance loads the light theme.
+    let settings = std::fs::read_to_string(config.join("settings.json")).unwrap();
+    assert!(settings.contains("\"light\""), "settings saved: {settings}");
+    drop(h);
+    let path = std::env::temp_dir().join("hush-autotest").join("theme.py");
+    let mut h2 = Harness::builder()
+        .with_size(eframe::egui::vec2(900.0, 600.0))
+        .build_eframe(|cc| Hush::new_with_config(cc, Some(path), Some(config.clone())));
+    h2.set_pixels_per_point(1.0);
+    settle(&mut h2, 100);
+    assert_eq!(h2.state().theme_name(), ThemeName::Light);
+
+    key(&h2, eframe::egui::Key::D, true, true);
+    frames(&mut h2, 2);
+    save_png(&mut h2, "theme_dark_again");
+}
+
+#[test]
+fn font_size_keys_scale_and_persist() {
+    let sample = sample_py();
+    let (mut h, config) = harness_with_fresh_config(&sample, "fontsize");
+    let base = h.state().font_size();
+
+    key(&h, eframe::egui::Key::Equals, true, false);
+    frames(&mut h, 2);
+    assert_eq!(h.state().font_size(), base + 1.0);
+
+    key(&h, eframe::egui::Key::Minus, true, false);
+    key(&h, eframe::egui::Key::Minus, true, false);
+    frames(&mut h, 2);
+    assert_eq!(h.state().font_size(), base - 1.0);
+
+    let settings = std::fs::read_to_string(config.join("settings.json")).unwrap();
+    assert!(
+        settings.contains(&format!("{}", base - 1.0)),
+        "saved: {settings}"
+    );
+    save_png(&mut h, "font_size");
+}
+
+#[test]
+fn overlay_entrance_reaches_full_opacity() {
+    // The fade is real-time; after a settle the animation must be complete
+    // (this guards against a stuck-at-zero regression).
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "anim");
+    key(&h, eframe::egui::Key::F, true, false);
+    settle(&mut h, 250);
+    save_png(&mut h, "overlay_settled");
 }

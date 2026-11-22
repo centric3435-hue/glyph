@@ -2,7 +2,7 @@
 
 use crate::editor::{self, EditorState, FindMarker};
 use crate::highlight_worker::HighlightHandle;
-use crate::theme::Theme;
+use crate::theme::{Theme, ThemeName};
 use crate::workspace_worker::WorkspaceWorker;
 use eframe::egui::{self, Color32, Frame, Key, Margin, Modifiers, Stroke, TextEdit};
 use hush_core::buffer::Buffer;
@@ -12,6 +12,7 @@ use hush_core::highlight::lang_for_path;
 use hush_core::highlight::{Span, Style};
 use hush_core::search::{self, Match, SearchOptions};
 use hush_core::workspace::{FileMatch, RecentEntry, WorkspaceIndex};
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -21,6 +22,22 @@ const SWITCHER_LIMIT: usize = 12;
 const WS_SEARCH_MAX_MATCHES: usize = 200;
 const WS_SEARCH_MAX_FILE: u64 = 2 * 1024 * 1024;
 const WS_SEARCH_DEBOUNCE: Duration = Duration::from_millis(200);
+const OVERLAY_ANIM: f32 = 0.12; // seconds; soft fade + slide
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct Settings {
+    theme: String,
+    font_size: f32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: "dark".into(),
+            font_size: 14.0,
+        }
+    }
+}
 
 #[derive(Default)]
 struct SwitcherState {
@@ -48,6 +65,8 @@ struct SearchState {
     ws_debounce: Option<Instant>,
     current: usize,
     focus: bool,
+    /// When this overlay was opened — drives the soft fade/slide.
+    opened_at: Option<Instant>,
     /// The query whose first match the caret already jumped to. Typing a
     /// new character re-follows; cycling with Enter doesn't.
     followed_query: String,
@@ -70,24 +89,28 @@ impl SearchState {
         self.ws_selected = 0;
         self.current = 0;
         self.followed_query.clear();
+        self.opened_at = None;
         self.focus = true;
     }
 
     fn open_find(&mut self) {
         self.close_all();
         self.find_open = true;
+        self.opened_at = Some(Instant::now());
         self.focus = true;
     }
 
     fn open_replace(&mut self) {
         self.close_all();
         self.replace_open = true;
+        self.opened_at = Some(Instant::now());
         self.focus = true;
     }
 
     fn open_goto(&mut self) {
         self.close_all();
         self.goto_open = true;
+        self.opened_at = Some(Instant::now());
         self.focus = true;
     }
 
@@ -96,7 +119,17 @@ impl SearchState {
         self.ws_open = true;
         self.ws_seen.clear();
         self.ws_debounce = None;
+        self.opened_at = Some(Instant::now());
         self.focus = true;
+    }
+
+    /// Eased 0→1 progress of the open animation (1.0 when fully shown).
+    fn anim_t(&self) -> f32 {
+        let Some(t0) = self.opened_at else {
+            return 1.0;
+        };
+        let p = (t0.elapsed().as_secs_f32() / OVERLAY_ANIM).min(1.0);
+        1.0 - (1.0 - p).powi(3)
     }
 }
 
@@ -123,12 +156,27 @@ enum SearchAction {
     None,
 }
 
-/// Small search overlays anchor top-right so they never cover the code.
+/// Small search overlays anchor top-right so they never cover the code,
+/// sliding in softly from above.
 #[allow(deprecated)]
-fn top_right_modal(id: &'static str) -> egui::Modal {
-    let area =
-        egui::Modal::default_area(egui::Id::new(id)).anchor(egui::Align2::RIGHT_TOP, [-24.0, 24.0]);
+fn top_right_modal(id: &'static str, t: f32) -> egui::Modal {
+    let slide = (1.0 - t) * 12.0;
+    let area = egui::Modal::default_area(egui::Id::new(id))
+        .anchor(egui::Align2::RIGHT_TOP, [-24.0, 24.0 - slide]);
     egui::Modal::new(egui::Id::new(id)).area(area)
+}
+
+/// Centered modal (workspace search) with the same soft entrance.
+#[allow(deprecated)]
+fn centered_modal(id: &'static str, t: f32) -> egui::Modal {
+    let slide = (1.0 - t) * 16.0;
+    let area = egui::Modal::default_area(egui::Id::new(id))
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, slide]);
+    egui::Modal::new(egui::Id::new(id)).area(area)
+}
+
+fn faded_backdrop(_theme: &Theme, base_alpha: f32, t: f32) -> Color32 {
+    Color32::from_black_alpha((base_alpha * t) as u8)
 }
 
 pub struct Hush {
@@ -144,12 +192,27 @@ pub struct Hush {
     recent: Vec<RecentEntry>,
     switcher: SwitcherState,
     search: SearchState,
+    /// Test override for where settings/recent live (None → user config dir).
+    settings_dir: Option<PathBuf>,
     error: Option<String>,
 }
 
 impl Hush {
     pub fn new(cc: &eframe::CreationContext<'_>, path: Option<PathBuf>) -> Self {
-        let theme = Theme::default();
+        Self::new_with_config(cc, path, None)
+    }
+
+    pub fn new_with_config(
+        cc: &eframe::CreationContext<'_>,
+        path: Option<PathBuf>,
+        settings_dir: Option<PathBuf>,
+    ) -> Self {
+        let settings = load_settings(settings_dir.as_deref());
+        let mut theme = match ThemeName::parse(&settings.theme) {
+            Some(ThemeName::Light) => Theme::light(settings.font_size),
+            _ => Theme::dark(settings.font_size),
+        };
+        theme = theme.with_font_size(settings.font_size);
         theme.install(&cc.egui_ctx);
 
         let initial_path = path.clone();
@@ -172,9 +235,10 @@ impl Hush {
             workspace: None,
             workspace_root: None,
             workspace_error: None,
-            recent: load_recent(),
+            recent: load_recent_in(settings_dir.as_deref()),
             switcher: SwitcherState::default(),
             search: SearchState::default(),
+            settings_dir,
             error,
         };
         app.request_highlight(true);
@@ -190,6 +254,31 @@ impl Hush {
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "untitled".to_string())
+    }
+
+    fn toggle_theme(&mut self, ctx: &egui::Context) {
+        let font_size = self.theme.font_size;
+        self.theme = match self.theme.name {
+            ThemeName::Dark => Theme::light(font_size),
+            ThemeName::Light => Theme::dark(font_size),
+        };
+        // Fonts don't change with the mood — colors only. Re-running
+        // set_fonts would rebuild the atlas under live galleys.
+        self.theme.install_colors(ctx);
+        // Cached galleys bake in old colors; re-lay-out every visible line.
+        editor::clear_galleys(&mut self.editor);
+        save_settings(self);
+    }
+
+    fn set_font_size(&mut self, ctx: &egui::Context, size: f32) {
+        let size = size.clamp(9.0, 28.0);
+        if (self.theme.font_size - size).abs() < 0.01 {
+            return;
+        }
+        self.theme = self.theme.with_font_size(size);
+        self.theme.install(ctx);
+        editor::clear_galleys(&mut self.editor);
+        save_settings(self);
     }
 
     fn request_highlight(&mut self, immediate: bool) {
@@ -598,8 +687,8 @@ impl Hush {
             .stroke(Stroke::new(1.0, self.theme.hairline))
             .corner_radius(8)
             .inner_margin(Margin::same(16));
-        top_right_modal("hush-find")
-            .backdrop_color(Color32::from_black_alpha(120))
+        top_right_modal("hush-find", self.search.anim_t())
+            .backdrop_color(faded_backdrop(&self.theme, 120.0, self.search.anim_t()))
             .frame(frame)
             .show(ctx, |ui| {
                 Self::search_frame_body(ui, &self.theme, "Find", counter);
@@ -637,8 +726,8 @@ impl Hush {
             .stroke(Stroke::new(1.0, self.theme.hairline))
             .corner_radius(8)
             .inner_margin(Margin::same(16));
-        top_right_modal("hush-replace")
-            .backdrop_color(Color32::from_black_alpha(120))
+        top_right_modal("hush-replace", self.search.anim_t())
+            .backdrop_color(faded_backdrop(&self.theme, 120.0, self.search.anim_t()))
             .frame(frame)
             .show(ctx, |ui| {
                 Self::search_frame_body(ui, &self.theme, "Replace", counter);
@@ -686,8 +775,8 @@ impl Hush {
             .stroke(Stroke::new(1.0, self.theme.hairline))
             .corner_radius(8)
             .inner_margin(Margin::same(16));
-        top_right_modal("hush-goto")
-            .backdrop_color(Color32::from_black_alpha(120))
+        top_right_modal("hush-goto", self.search.anim_t())
+            .backdrop_color(faded_backdrop(&self.theme, 120.0, self.search.anim_t()))
             .frame(frame)
             .show(ctx, |ui| {
                 Self::search_frame_body(ui, &self.theme, "Go to line", String::new());
@@ -723,8 +812,8 @@ impl Hush {
             .stroke(Stroke::new(1.0, self.theme.hairline))
             .corner_radius(8)
             .inner_margin(Margin::same(16));
-        egui::Modal::new(egui::Id::new("hush-ws-search"))
-            .backdrop_color(Color32::from_black_alpha(150))
+        centered_modal("hush-ws-search", self.search.anim_t())
+            .backdrop_color(faded_backdrop(&self.theme, 150.0, self.search.anim_t()))
             .frame(frame)
             .show(ctx, |ui| {
                 ui.set_width(640.0);
@@ -801,7 +890,7 @@ impl Hush {
         }
         self.recent.sort_by(|a, b| b.last_open.cmp(&a.last_open));
         self.recent.truncate(RECENT_LIMIT);
-        persist_recent(&self.recent);
+        persist_recent_in(self.settings_dir.as_deref(), &self.recent);
     }
 
     fn search_matches(&self) -> Vec<FileMatch> {
@@ -1052,6 +1141,14 @@ impl Hush {
         self.editor.doc_pos_of(line, col)
     }
 
+    pub(crate) fn theme_name(&self) -> ThemeName {
+        self.theme.name
+    }
+
+    pub(crate) fn font_size(&self) -> f32 {
+        self.theme.font_size
+    }
+
     pub(crate) fn start_workspace_for_test(&mut self, root: PathBuf) {
         self.open_workspace(root);
     }
@@ -1078,6 +1175,26 @@ impl Hush {
 
 impl eframe::App for Hush {
     fn ui(&mut self, ui: &mut eframe::egui::Ui, _frame: &mut eframe::Frame) {
+        // Theme & font-size controls.
+        if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Equals)) {
+            self.set_font_size(ui.ctx(), self.theme.font_size + 1.0);
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Minus)) {
+            self.set_font_size(ui.ctx(), self.theme.font_size - 1.0);
+        }
+        if ui.input_mut(|i| {
+            i.consume_key(
+                Modifiers {
+                    ctrl: true,
+                    shift: true,
+                    ..Modifiers::NONE
+                },
+                Key::D,
+            )
+        }) {
+            self.toggle_theme(ui.ctx());
+        }
+
         // Search overlay shortcuts: consumed so the editor never sees them.
         // Any overlay replaces any other (including the file switcher).
         // Specific combos first: consume_key matches modifiers logically,
@@ -1226,42 +1343,59 @@ fn unix_now() -> u64 {
         .as_secs()
 }
 
-#[cfg(not(test))]
-fn recent_file_path() -> Option<PathBuf> {
-    dirs::config_dir().map(|dir| dir.join("hush").join("recent.json"))
+/// Where settings.json / recent.json live: the test-provided dir, else the
+/// user's config dir. `None` config dir (e.g. portable oddities) disables
+/// persistence entirely rather than failing.
+fn config_root(settings_dir: Option<&Path>) -> Option<PathBuf> {
+    settings_dir
+        .map(|d| d.to_path_buf())
+        .or_else(|| dirs::config_dir().map(|d| d.join("hush")))
 }
 
-#[cfg(not(test))]
-fn load_recent() -> Vec<RecentEntry> {
-    let Some(path) = recent_file_path() else {
+fn load_settings(settings_dir: Option<&Path>) -> Settings {
+    let Some(root) = config_root(settings_dir) else {
+        return Settings::default();
+    };
+    let Ok(bytes) = std::fs::read(root.join("settings.json")) else {
+        return Settings::default();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+fn save_settings(app: &Hush) {
+    let Some(root) = config_root(app.settings_dir.as_deref()) else {
+        return;
+    };
+    let settings = Settings {
+        theme: app.theme.name.as_str().to_string(),
+        font_size: app.theme.font_size,
+    };
+    if std::fs::create_dir_all(&root).is_err() {
+        return;
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&settings) {
+        let _ = fs::save_atomic(&root.join("settings.json"), &json);
+    }
+}
+
+fn load_recent_in(settings_dir: Option<&Path>) -> Vec<RecentEntry> {
+    let Some(root) = config_root(settings_dir) else {
         return Vec::new();
     };
-    let Ok(bytes) = std::fs::read(path) else {
+    let Ok(bytes) = std::fs::read(root.join("recent.json")) else {
         return Vec::new();
     };
     serde_json::from_slice(&bytes).unwrap_or_default()
 }
 
-#[cfg(test)]
-fn load_recent() -> Vec<RecentEntry> {
-    Vec::new()
-}
-
-#[cfg(not(test))]
-fn persist_recent(recent: &[RecentEntry]) {
-    let Some(path) = recent_file_path() else {
+fn persist_recent_in(settings_dir: Option<&Path>, recent: &[RecentEntry]) {
+    let Some(root) = config_root(settings_dir) else {
         return;
     };
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    if std::fs::create_dir_all(parent).is_err() {
+    if std::fs::create_dir_all(&root).is_err() {
         return;
     }
     if let Ok(json) = serde_json::to_string_pretty(recent) {
-        let _ = fs::save_atomic(&path, &json);
+        let _ = fs::save_atomic(&root.join("recent.json"), &json);
     }
 }
-
-#[cfg(test)]
-fn persist_recent(_recent: &[RecentEntry]) {}

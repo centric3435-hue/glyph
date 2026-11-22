@@ -66,6 +66,8 @@ pub struct EditorState {
     /// Column the caret keeps when moving vertically.
     goal_col: Option<usize>,
     scroll_y: f32,
+    /// Where the wheel wants scroll_y to be; scroll_y eases toward it.
+    scroll_target_y: f32,
     scroll_x: f32,
     dragging: bool,
     /// Line index -> laid out galley; cleared on any edit or new spans.
@@ -83,6 +85,7 @@ impl Default for EditorState {
             cursor: Cursor::collapsed(0),
             goal_col: None,
             scroll_y: 0.0,
+            scroll_target_y: 0.0,
             scroll_x: 0.0,
             dragging: false,
             galleys: HashMap::new(),
@@ -235,12 +238,27 @@ pub fn show(
             Event::MouseWheel { delta, .. } => {
                 let content_h = total_lines as f32 * m.row_height;
                 let max_scroll_y = (content_h - viewport.y).max(0.0);
-                state.scroll_y = (state.scroll_y - delta.y * m.row_height).clamp(0.0, max_scroll_y);
+                state.scroll_target_y =
+                    (state.scroll_target_y - delta.y * m.row_height).clamp(0.0, max_scroll_y);
                 if delta.x != 0.0 {
                     state.scroll_x = (state.scroll_x - delta.x * m.row_height).max(0.0);
                 }
             }
             _ => {}
+        }
+    }
+
+    // Smooth vertical scrolling: ease the actual offset toward the target.
+    {
+        let content_h = total_lines as f32 * m.row_height;
+        let max_scroll_y = (content_h - viewport.y).max(0.0);
+        state.scroll_target_y = state.scroll_target_y.clamp(0.0, max_scroll_y);
+        let diff = state.scroll_target_y - state.scroll_y;
+        if diff.abs() > 0.5 {
+            state.scroll_y += diff * 0.22;
+            ui.ctx().request_repaint();
+        } else {
+            state.scroll_y = state.scroll_target_y;
         }
     }
 
@@ -281,6 +299,7 @@ pub fn show(
 
     // ---- paint -------------------------------------------------------------
     let painter = ui.painter_at(rect);
+    paint_current_line(state, buffer, &painter, &m, rect, paint_line_count, theme);
     paint_selection(
         state,
         buffer,
@@ -353,6 +372,7 @@ fn reveal_cursor(state: &mut EditorState, buffer: &Buffer, m: &Metrics, viewport
         state.scroll_y = (y_bottom - viewport.y).min(max_scroll_y);
     }
     state.scroll_y = state.scroll_y.clamp(0.0, max_scroll_y);
+    state.scroll_target_y = state.scroll_y;
 
     let x = col as f32 * m.char_width;
     if x < state.scroll_x {
@@ -887,6 +907,39 @@ fn paint_find_markers(
             fill,
         );
     }
+}
+
+/// A barely-there tint on the caret's row — the calm editor staple. Hidden
+/// while a selection is active so it never fights the selection highlight.
+fn paint_current_line(
+    state: &EditorState,
+    buffer: &Buffer,
+    painter: &egui::Painter,
+    m: &Metrics,
+    rect: Rect,
+    total_lines: usize,
+    theme: &Theme,
+) {
+    if state.cursor.is_selection() {
+        return;
+    }
+    let (line, _) = buffer.line_col(state.cursor.head);
+    if line > total_lines.saturating_sub(1) {
+        return;
+    }
+    let y = rect.top() + line as f32 * m.row_height - state.scroll_y;
+    if y < rect.top() - m.row_height || y > rect.bottom() {
+        return;
+    }
+    let tint = Color32::from_rgba_unmultiplied(theme.fg.r(), theme.fg.g(), theme.fg.b(), 8);
+    painter.rect_filled(
+        Rect::from_min_max(
+            Pos2::new(rect.left(), y),
+            Pos2::new(rect.right(), y + m.row_height),
+        ),
+        0.0,
+        tint,
+    );
 }
 
 fn paint_cursor(
