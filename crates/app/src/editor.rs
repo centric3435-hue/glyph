@@ -26,6 +26,17 @@ pub struct EditRecord {
 
 pub type EditLog = Vec<EditRecord>;
 
+/// A search match drawn under the text while a find/replace overlay is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FindMarker {
+    /// Char offset of the match.
+    pub start: usize,
+    /// Match length in chars (always within one line).
+    pub len: usize,
+    /// The match the caret is on — drawn stronger.
+    pub current: bool,
+}
+
 #[derive(Clone)]
 pub struct Metrics {
     pub font_id: FontId,
@@ -83,9 +94,22 @@ impl Default for EditorState {
 }
 
 impl EditorState {
-    #[cfg(test)]
     pub(crate) fn cursor_head(&self) -> usize {
         self.cursor.head
+    }
+
+    /// Jump the caret to a char offset (goto-line, search results).
+    pub(crate) fn goto_char(&mut self, char_idx: usize) {
+        self.cursor = Cursor::collapsed(char_idx);
+        self.goal_col = None;
+        self.reveal_cursor = true;
+    }
+
+    /// Select a char range (e.g. the current search match).
+    pub(crate) fn select_range(&mut self, anchor: usize, head: usize) {
+        self.cursor = Cursor { anchor, head };
+        self.goal_col = None;
+        self.reveal_cursor = true;
     }
 
     /// Screen position of a document (line, col), same math the painter uses.
@@ -144,6 +168,7 @@ pub fn show(
     theme: &Theme,
     spans: &mut Option<Arc<Vec<Span>>>,
     interactive: bool,
+    find_markers: &[FindMarker],
 ) -> Interaction {
     let viewport = ui.available_size();
     let (rect, response) = ui.allocate_exact_size(viewport, Sense::click_and_drag());
@@ -265,6 +290,17 @@ pub fn show(
         paint_gutter_w,
         paint_line_count,
         theme,
+    );
+    paint_find_markers(
+        state,
+        buffer,
+        &painter,
+        &m,
+        rect,
+        paint_gutter_w,
+        paint_line_count,
+        theme,
+        find_markers,
     );
     paint_text(
         ui.ctx(),
@@ -805,6 +841,50 @@ fn paint_selection(
             Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x1, y + m.row_height)),
             0.0,
             sel,
+        );
+    }
+}
+
+/// Draw search-match underlays while a find/replace overlay is open.
+#[allow(clippy::too_many_arguments)]
+fn paint_find_markers(
+    state: &EditorState,
+    buffer: &Buffer,
+    painter: &egui::Painter,
+    m: &Metrics,
+    rect: Rect,
+    gutter_w: f32,
+    total_lines: usize,
+    theme: &Theme,
+    markers: &[FindMarker],
+) {
+    if markers.is_empty() {
+        return;
+    }
+    let t_left = text_left(rect, gutter_w);
+    for marker in markers {
+        let (line, col) = buffer.line_col(marker.start);
+        if line > total_lines.saturating_sub(1) {
+            continue;
+        }
+        let end_col = col + marker.len;
+        let x0 = t_left + col as f32 * m.char_width - state.scroll_x;
+        let x1 = t_left + end_col as f32 * m.char_width - state.scroll_x;
+        let y = rect.top() + line as f32 * m.row_height - state.scroll_y;
+        if y < rect.top() - m.row_height || y > rect.bottom() {
+            continue;
+        }
+        let alpha = if marker.current { 92 } else { 30 };
+        let fill = Color32::from_rgba_unmultiplied(
+            theme.accent.r(),
+            theme.accent.g(),
+            theme.accent.b(),
+            alpha,
+        );
+        painter.rect_filled(
+            Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x1, y + m.row_height)),
+            0.0,
+            fill,
         );
     }
 }

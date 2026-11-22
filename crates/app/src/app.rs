@@ -1,15 +1,16 @@
 //! The app: one text surface + a whisper-thin status strip. Nothing else.
 
-use crate::editor::{self, EditorState};
+use crate::editor::{self, EditorState, FindMarker};
 use crate::highlight_worker::HighlightHandle;
 use crate::theme::Theme;
 use crate::workspace_worker::WorkspaceWorker;
-use eframe::egui::{self, Color32, Frame, Key, Margin, Stroke, TextEdit};
+use eframe::egui::{self, Color32, Frame, Key, Margin, Modifiers, Stroke, TextEdit};
 use hush_core::buffer::Buffer;
 use hush_core::fs;
 use hush_core::highlight::lang_for_path;
 #[cfg(test)]
 use hush_core::highlight::{Span, Style};
+use hush_core::search::{self, Match, SearchOptions};
 use hush_core::workspace::{FileMatch, RecentEntry, WorkspaceIndex};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -17,6 +18,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const HIGHLIGHT_DEBOUNCE: Duration = Duration::from_millis(150);
 const RECENT_LIMIT: usize = 200;
 const SWITCHER_LIMIT: usize = 12;
+const WS_SEARCH_MAX_MATCHES: usize = 200;
+const WS_SEARCH_MAX_FILE: u64 = 2 * 1024 * 1024;
+const WS_SEARCH_DEBOUNCE: Duration = Duration::from_millis(200);
 
 #[derive(Default)]
 struct SwitcherState {
@@ -24,6 +28,95 @@ struct SwitcherState {
     query: String,
     selected: usize,
     focus_query: bool,
+}
+
+/// All find/replace/goto/workspace-search overlays. At most one is open;
+/// while any is, keyboard input goes to the overlay, not the editor.
+#[derive(Default)]
+struct SearchState {
+    find_open: bool,
+    replace_open: bool,
+    goto_open: bool,
+    ws_open: bool,
+    query: String,
+    replacement: String,
+    goto_text: String,
+    ws_query: String,
+    ws_seen: String,
+    ws_results: Vec<WsMatch>,
+    ws_selected: usize,
+    ws_debounce: Option<Instant>,
+    current: usize,
+    focus: bool,
+}
+
+impl SearchState {
+    fn any_open(&self) -> bool {
+        self.find_open || self.replace_open || self.goto_open || self.ws_open
+    }
+
+    fn close_all(&mut self) {
+        self.find_open = false;
+        self.replace_open = false;
+        self.goto_open = false;
+        self.ws_open = false;
+        self.query.clear();
+        self.goto_text.clear();
+        self.ws_query.clear();
+        self.ws_results.clear();
+        self.ws_selected = 0;
+        self.current = 0;
+        self.focus = true;
+    }
+
+    fn open_find(&mut self) {
+        self.close_all();
+        self.find_open = true;
+        self.focus = true;
+    }
+
+    fn open_replace(&mut self) {
+        self.close_all();
+        self.replace_open = true;
+        self.focus = true;
+    }
+
+    fn open_goto(&mut self) {
+        self.close_all();
+        self.goto_open = true;
+        self.focus = true;
+    }
+
+    fn open_ws(&mut self) {
+        self.close_all();
+        self.ws_open = true;
+        self.ws_seen.clear();
+        self.ws_debounce = None;
+        self.focus = true;
+    }
+}
+
+#[derive(Clone, Debug)]
+struct WsMatch {
+    path: PathBuf,
+    display: String,
+    line: usize,
+    col: usize,
+    snippet: String,
+}
+
+enum SearchKey {
+    Close,
+    Next,
+    Prev,
+    ReplaceNext,
+    ReplaceAll,
+    Goto,
+    OpenResult,
+}
+
+enum SearchAction {
+    None,
 }
 
 pub struct Hush {
@@ -38,6 +131,7 @@ pub struct Hush {
     workspace_error: Option<String>,
     recent: Vec<RecentEntry>,
     switcher: SwitcherState,
+    search: SearchState,
     error: Option<String>,
 }
 
@@ -68,6 +162,7 @@ impl Hush {
             workspace_error: None,
             recent: load_recent(),
             switcher: SwitcherState::default(),
+            search: SearchState::default(),
             error,
         };
         app.request_highlight(true);
@@ -158,6 +253,511 @@ impl Hush {
         self.switcher.query.clear();
         self.switcher.selected = 0;
         self.switcher.focus_query = true;
+    }
+
+    // ---- search overlays ----------------------------------------------------
+
+    /// The active find matches, recomputed per frame while an overlay is open.
+    fn find_matches(&self) -> Vec<Match> {
+        if self.search.find_open || self.search.replace_open {
+            search::find_all(
+                &self.buffer.text(),
+                &self.search.query,
+                SearchOptions::default(),
+            )
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn find_markers(&self) -> Vec<FindMarker> {
+        if !(self.search.find_open || self.search.replace_open) {
+            return Vec::new();
+        }
+        self.find_matches()
+            .into_iter()
+            .enumerate()
+            .map(|(i, m)| FindMarker {
+                start: m.start,
+                len: m.len,
+                current: i == self.search.current,
+            })
+            .collect()
+    }
+
+    fn cycle_match(&mut self, forward: bool) {
+        let matches = self.find_matches();
+        if matches.is_empty() {
+            return;
+        }
+        self.search.current = if forward {
+            (self.search.current + 1) % matches.len()
+        } else {
+            self.search
+                .current
+                .checked_sub(1)
+                .unwrap_or(matches.len() - 1)
+        };
+        let m = matches[self.search.current];
+        self.editor.select_range(m.start, m.start + m.len);
+    }
+
+    fn replace_next(&mut self) {
+        let matches = self.find_matches();
+        let Some(m) = matches.get(self.search.current) else {
+            return;
+        };
+        let replacement = self.search.replacement.clone();
+        let _group = self.buffer.edit(m.start, m.start + m.len, &replacement);
+        self.highlight.invalidate();
+        editor::clear_galleys(&mut self.editor);
+        self.editor.goto_char(m.start + replacement.chars().count());
+        self.last_edit = Some(Instant::now());
+        self.cycle_match(true);
+    }
+
+    fn replace_everywhere(&mut self) {
+        let text = self.buffer.text();
+        let (new_text, count) = search::replace_all(
+            &text,
+            &self.search.query,
+            &self.search.replacement,
+            SearchOptions::default(),
+        );
+        if count == 0 {
+            return;
+        }
+        let caret = self.editor.cursor_head().min(new_text.chars().count());
+        self.buffer.edit(0, text.chars().count(), &new_text);
+        self.highlight.invalidate();
+        editor::clear_galleys(&mut self.editor);
+        self.editor.goto_char(caret);
+        self.last_edit = Some(Instant::now());
+        self.search.close_all();
+        self.switcher.open = false;
+        self.error = Some(format!("Replaced {count} occurrence(s) — Ctrl+Z undoes"));
+    }
+
+    fn parse_goto(&self) -> Option<(usize, usize)> {
+        let text = self.search.goto_text.trim();
+        if text.is_empty() {
+            return None;
+        }
+        let (line_s, col_s) = text.split_once(':').unwrap_or((text, ""));
+        let line: usize = line_s.trim().parse().ok()?;
+        let col: usize = col_s.trim().parse().unwrap_or(1);
+        let line = line.max(1).min(self.buffer.line_count().max(1));
+        let col = col.max(1);
+        Some((line - 1, col - 1))
+    }
+
+    fn run_ws_search(&mut self) {
+        self.search.ws_results.clear();
+        self.search.ws_selected = 0;
+        let Some(index) = self.workspace.as_ref() else {
+            return;
+        };
+        let query = self.search.ws_query.clone();
+        if query.trim().is_empty() {
+            return;
+        }
+        let opts = SearchOptions::default();
+        let mut total = 0usize;
+        for file in index.files() {
+            if total >= WS_SEARCH_MAX_MATCHES {
+                break;
+            }
+            let Ok(metadata) = std::fs::metadata(&file.path) else {
+                continue;
+            };
+            if metadata.len() > WS_SEARCH_MAX_FILE {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&file.path) else {
+                continue;
+            };
+            for m in search::find_all(&text, &query, opts) {
+                let snippet = {
+                    let raw = text.lines().nth(m.line).unwrap_or("");
+                    let trimmed = raw.trim();
+                    if trimmed.chars().count() > 120 {
+                        format!("{}…", trimmed.chars().take(119).collect::<String>())
+                    } else {
+                        trimmed.to_string()
+                    }
+                };
+                self.search.ws_results.push(WsMatch {
+                    path: file.path.clone(),
+                    display: file.display.clone(),
+                    line: m.line,
+                    col: m.col,
+                    snippet,
+                });
+                total += 1;
+                if total >= WS_SEARCH_MAX_MATCHES {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn update_search(&mut self, ui: &mut egui::Ui) -> SearchAction {
+        let Some(action) = self.handle_search_keys(ui) else {
+            return SearchAction::None;
+        };
+        match action {
+            SearchKey::Close => {
+                self.search.close_all();
+                SearchAction::None
+            }
+            SearchKey::Next => {
+                self.cycle_match(true);
+                SearchAction::None
+            }
+            SearchKey::Prev => {
+                self.cycle_match(false);
+                SearchAction::None
+            }
+            SearchKey::ReplaceNext => {
+                self.replace_next();
+                SearchAction::None
+            }
+            SearchKey::ReplaceAll => {
+                self.replace_everywhere();
+                SearchAction::None
+            }
+            SearchKey::Goto => {
+                if let Some((line, col)) = self.parse_goto() {
+                    let char_idx = self.buffer.char_of(line, col);
+                    self.editor.goto_char(char_idx);
+                    self.search.close_all();
+                    SearchAction::None
+                } else {
+                    SearchAction::None
+                }
+            }
+            SearchKey::OpenResult => {
+                let picked = self
+                    .search
+                    .ws_results
+                    .get(self.search.ws_selected)
+                    .map(|m| (m.path.clone(), m.line, m.col));
+                let Some((path, line, col)) = picked else {
+                    return SearchAction::None;
+                };
+                self.search.close_all();
+                self.open_file(path);
+                let char_idx = self.buffer.char_of(line, col);
+                self.editor.goto_char(char_idx);
+                SearchAction::None
+            }
+        }
+    }
+
+    fn handle_search_keys(&mut self, ui: &mut egui::Ui) -> Option<SearchKey> {
+        if !self.search.any_open() {
+            return None;
+        }
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::NONE
+        };
+        let escape = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+            || ui.input_mut(|i| i.consume_key(shift, Key::Escape));
+        let next = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+        let prev = ui.input_mut(|i| i.consume_key(shift, Key::Enter));
+        let replace_next = ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Enter));
+        let replace_all = ui.input_mut(|i| {
+            i.consume_key(
+                Modifiers {
+                    ctrl: true,
+                    shift: true,
+                    ..Modifiers::NONE
+                },
+                Key::Enter,
+            )
+        });
+
+        if escape {
+            return Some(SearchKey::Close);
+        }
+        if self.search.goto_open && next {
+            return Some(SearchKey::Goto);
+        }
+        if self.search.ws_open && next {
+            return Some(SearchKey::OpenResult);
+        }
+        if (self.search.find_open || self.search.replace_open) && replace_all {
+            return Some(SearchKey::ReplaceAll);
+        }
+        if self.search.replace_open && replace_next {
+            return Some(SearchKey::ReplaceNext);
+        }
+        if self.search.find_open && next {
+            return Some(SearchKey::Next);
+        }
+        if self.search.find_open && prev {
+            return Some(SearchKey::Prev);
+        }
+        if prev && self.search.replace_open {
+            return Some(SearchKey::Prev);
+        }
+        None
+    }
+
+    fn show_search_overlays(&mut self, ctx: &egui::Context) {
+        if self.search.goto_open {
+            self.show_goto_overlay(ctx);
+        } else if self.search.replace_open {
+            self.show_replace_overlay(ctx);
+        } else if self.search.find_open {
+            self.show_find_overlay(ctx);
+        } else if self.search.ws_open {
+            self.show_ws_overlay(ctx);
+        }
+    }
+
+    fn search_frame_body(ui: &mut egui::Ui, theme: &Theme, title: &str, counter: String) {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(title).small().color(theme.muted));
+            if !counter.is_empty() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(egui::RichText::new(counter).small().color(theme.muted));
+                });
+            }
+        });
+        ui.add_space(8.0);
+    }
+
+    #[allow(deprecated)] // egui TextEdit ids are still the stable way to focus
+    fn labeled_input(
+        ui: &mut egui::Ui,
+        theme: &Theme,
+        id: &str,
+        text: &mut String,
+        hint: &str,
+        focus: bool,
+    ) {
+        let response = ui.add(
+            TextEdit::singleline(text)
+                .id(egui::Id::new(id))
+                .font(theme.font_id())
+                .hint_text(hint)
+                .desired_width(f32::INFINITY),
+        );
+        if focus {
+            response.request_focus();
+        }
+    }
+
+    #[allow(deprecated)]
+    fn show_find_overlay(&mut self, ctx: &egui::Context) {
+        let matches = self.find_matches();
+        let count = matches.len();
+        let current = if count == 0 {
+            0
+        } else {
+            self.search.current + 1
+        };
+        let counter = if count == 0 {
+            "No matches".to_string()
+        } else {
+            format!("{current} of {count}")
+        };
+        let focus = self.search.focus;
+        self.search.focus = false;
+
+        let frame = Frame::NONE
+            .fill(self.theme.bg)
+            .stroke(Stroke::new(1.0, self.theme.hairline))
+            .corner_radius(8)
+            .inner_margin(Margin::same(16));
+        egui::Modal::new(egui::Id::new("hush-find"))
+            .backdrop_color(Color32::from_black_alpha(120))
+            .frame(frame)
+            .show(ctx, |ui| {
+                Self::search_frame_body(ui, &self.theme, "Find", counter);
+                Self::labeled_input(
+                    ui,
+                    &self.theme,
+                    "hush-find-query",
+                    &mut self.search.query,
+                    "Search in file…",
+                    focus,
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("↵ / ⇧↵ next / previous    esc close")
+                        .small()
+                        .color(self.theme.muted),
+                );
+            });
+    }
+
+    #[allow(deprecated)]
+    fn show_replace_overlay(&mut self, ctx: &egui::Context) {
+        let matches = self.find_matches();
+        let count = matches.len();
+        let counter = if count == 0 {
+            "No matches".to_string()
+        } else {
+            format!("{} match(es)", count)
+        };
+        let focus = self.search.focus;
+        self.search.focus = false;
+
+        let frame = Frame::NONE
+            .fill(self.theme.bg)
+            .stroke(Stroke::new(1.0, self.theme.hairline))
+            .corner_radius(8)
+            .inner_margin(Margin::same(16));
+        egui::Modal::new(egui::Id::new("hush-replace"))
+            .backdrop_color(Color32::from_black_alpha(120))
+            .frame(frame)
+            .show(ctx, |ui| {
+                Self::search_frame_body(ui, &self.theme, "Replace", counter);
+                Self::labeled_input(
+                    ui,
+                    &self.theme,
+                    "hush-replace-query",
+                    &mut self.search.query,
+                    "Search…",
+                    focus,
+                );
+                ui.add_space(4.0);
+                Self::labeled_input(
+                    ui,
+                    &self.theme,
+                    "hush-replace-with",
+                    &mut self.search.replacement,
+                    "Replace with… (empty deletes)",
+                    false,
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Replace next").clicked() {
+                        self.replace_next();
+                    }
+                    if ui.button("Replace all").clicked() {
+                        self.replace_everywhere();
+                    }
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new("⌃↵ replace next   ⌃⇧↵ replace all   esc close")
+                        .small()
+                        .color(self.theme.muted),
+                );
+            });
+    }
+
+    #[allow(deprecated)]
+    fn show_goto_overlay(&mut self, ctx: &egui::Context) {
+        let focus = self.search.focus;
+        self.search.focus = false;
+        let frame = Frame::NONE
+            .fill(self.theme.bg)
+            .stroke(Stroke::new(1.0, self.theme.hairline))
+            .corner_radius(8)
+            .inner_margin(Margin::same(16));
+        egui::Modal::new(egui::Id::new("hush-goto"))
+            .backdrop_color(Color32::from_black_alpha(120))
+            .frame(frame)
+            .show(ctx, |ui| {
+                Self::search_frame_body(ui, &self.theme, "Go to line", String::new());
+                Self::labeled_input(
+                    ui,
+                    &self.theme,
+                    "hush-goto-input",
+                    &mut self.search.goto_text,
+                    "Line number, or line:col (e.g. 42:8)",
+                    focus,
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("↵ go    esc close")
+                        .small()
+                        .color(self.theme.muted),
+                );
+            });
+    }
+
+    #[allow(deprecated)]
+    fn show_ws_overlay(&mut self, ctx: &egui::Context) {
+        let focus = self.search.focus;
+        self.search.focus = false;
+        let results = self.search.ws_results.len();
+        let counter = if results == 0 {
+            String::new()
+        } else {
+            format!("{results} result(s), capped at {WS_SEARCH_MAX_MATCHES}")
+        };
+        let frame = Frame::NONE
+            .fill(self.theme.bg)
+            .stroke(Stroke::new(1.0, self.theme.hairline))
+            .corner_radius(8)
+            .inner_margin(Margin::same(16));
+        egui::Modal::new(egui::Id::new("hush-ws-search"))
+            .backdrop_color(Color32::from_black_alpha(150))
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_width(640.0);
+                ui.label(
+                    egui::RichText::new("Search workspace")
+                        .small()
+                        .color(self.theme.muted),
+                );
+                ui.add_space(8.0);
+                Self::labeled_input(
+                    ui,
+                    &self.theme,
+                    "hush-ws-query",
+                    &mut self.search.ws_query,
+                    "Search all files…",
+                    focus,
+                );
+                ui.add_space(8.0);
+                if self.workspace.is_none() {
+                    ui.label(
+                        egui::RichText::new("Open a workspace with Ctrl+Shift+O first")
+                            .color(self.theme.muted),
+                    );
+                } else if results == 0 {
+                    ui.label(egui::RichText::new("No results").color(self.theme.muted));
+                } else {
+                    ui.label(
+                        egui::RichText::new(&counter)
+                            .small()
+                            .color(self.theme.muted),
+                    );
+                    egui::ScrollArea::vertical()
+                        .max_height(420.0)
+                        .show(ui, |ui| {
+                            for (index, m) in self.search.ws_results.iter().enumerate() {
+                                let selected = index == self.search.ws_selected;
+                                let label = format!("{}:{}  {}", m.display, m.line + 1, m.snippet);
+                                let text = egui::RichText::new(label)
+                                    .font(self.theme.font_id())
+                                    .color(if selected {
+                                        self.theme.fg
+                                    } else {
+                                        self.theme.muted
+                                    });
+                                let response = ui.selectable_label(selected, text);
+                                if response.clicked() {
+                                    self.search.ws_selected = index;
+                                    // Opening happens via Enter handling; clicking selects.
+                                }
+                            }
+                        });
+                }
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("↑↓ select   ↵ open    esc close")
+                        .small()
+                        .color(self.theme.muted),
+                );
+            });
     }
 
     fn record_open(&mut self, path: &Path) {
@@ -351,7 +951,7 @@ impl Hush {
                     ui.label(muted(format!("{} lines", self.buffer.line_count())));
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(muted("hush 0.3.0".to_string()));
+                        ui.label(muted("hush 0.4.0".to_string()));
                     });
                 });
             });
@@ -374,6 +974,16 @@ impl Hush {
 
     pub(crate) fn line_col(&self) -> (usize, usize) {
         self.buffer.line_col(self.editor.cursor_head())
+    }
+
+    pub(crate) fn selection(&self) -> (usize, usize) {
+        self.editor.cursor.range()
+    }
+
+    /// Selection endpoints as (line, col) pairs: (anchor, head).
+    pub(crate) fn selection_line_col(&self) -> ((usize, usize), (usize, usize)) {
+        let (a, b) = self.editor.cursor.range();
+        (self.buffer.line_col(a), self.buffer.line_col(b))
     }
 
     pub(crate) fn line_count(&self) -> usize {
@@ -436,6 +1046,35 @@ impl Hush {
 
 impl eframe::App for Hush {
     fn ui(&mut self, ui: &mut eframe::egui::Ui, _frame: &mut eframe::Frame) {
+        // Search overlay shortcuts: consumed so the editor never sees them.
+        // Any overlay replaces any other (including the file switcher).
+        // Specific combos first: consume_key matches modifiers logically,
+        // so Ctrl+Shift+F must be tested before Ctrl+F.
+        let modifiers = ui.input(|i| i.modifiers);
+        let shift_ctrl = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::NONE
+        };
+        if modifiers.ctrl && modifiers.shift {
+            if ui.input_mut(|i| i.consume_key(shift_ctrl, Key::F)) {
+                self.switcher.open = false;
+                self.search.open_ws();
+            }
+        } else if modifiers.ctrl && !modifiers.shift {
+            if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::F)) {
+                self.switcher.open = false;
+                self.search.open_find();
+            }
+            if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::H)) {
+                self.switcher.open = false;
+                self.search.open_replace();
+            }
+            if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::G)) {
+                self.switcher.open = false;
+                self.search.open_goto();
+            }
+        }
         if ui.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(Key::O)) {
             self.pick_workspace();
         }
@@ -446,9 +1085,30 @@ impl eframe::App for Hush {
         if ui.input(|i| i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(Key::O)) {
             self.pick_file();
         }
-        if !self.switcher.open && ui.input(|i| i.modifiers.ctrl && i.key_pressed(Key::P)) {
+        if !self.switcher.open
+            && !self.search.any_open()
+            && ui.input(|i| i.modifiers.ctrl && i.key_pressed(Key::P))
+        {
             self.open_switcher();
         }
+
+        // Workspace search debounce: (re)run once typing pauses.
+        if self.search.ws_open {
+            if self.search.ws_seen != self.search.ws_query {
+                self.search.ws_seen = self.search.ws_query.clone();
+                self.search.ws_debounce = Some(Instant::now());
+            }
+            if self
+                .search
+                .ws_debounce
+                .is_some_and(|t| t.elapsed() >= WS_SEARCH_DEBOUNCE)
+            {
+                self.search.ws_debounce = None;
+                self.run_ws_search();
+            }
+        }
+
+        self.update_search(ui);
 
         if let Some(result) = self.workspace_worker.poll() {
             match result {
@@ -468,7 +1128,8 @@ impl eframe::App for Hush {
         }
 
         self.status_strip(ui);
-        let editor_interactive = !self.switcher.open;
+        let overlay_open = self.switcher.open || self.search.any_open();
+        let find_markers = self.find_markers();
 
         let interaction = egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(self.theme.bg))
@@ -479,7 +1140,8 @@ impl eframe::App for Hush {
                     ui,
                     &self.theme,
                     &mut self.highlight.spans,
-                    editor_interactive,
+                    !overlay_open,
+                    &find_markers,
                 )
             })
             .inner;
@@ -507,6 +1169,7 @@ impl eframe::App for Hush {
             self.switcher.open = false;
             self.open_file(path);
         }
+        self.show_search_overlays(ui.ctx());
 
         // Errors float bottom-right, quiet.
         if let Some(err) = &self.error {

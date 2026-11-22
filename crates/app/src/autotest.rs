@@ -520,3 +520,150 @@ fn caret_line_col_tracks_selection_endpoints() {
     assert_eq!(app.line_col(), (6, 8), "caret at selection end");
     save_png(&mut h, "selection");
 }
+
+// ---- M4: find / replace / goto / workspace search ----------------------------
+
+use egui_kittest::kittest::Queryable;
+
+#[test]
+fn find_overlay_finds_and_cycles_matches() {
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "find");
+
+    key(&h, eframe::egui::Key::F, true, false);
+    frames(&mut h, 2);
+
+    // Typing the query must not touch the source buffer.
+    for c in "MAX".chars() {
+        h.event(eframe::egui::Event::Text(c.to_string()));
+        h.step();
+    }
+    assert_eq!(
+        h.state().buffer_text(),
+        sample,
+        "query input is not the editor"
+    );
+
+    // "MAX" appears once (line 6, col 0). Enter selects it.
+    key(&h, eframe::egui::Key::Enter, false, false);
+    frames(&mut h, 2);
+    let (anchor, head) = h.state().selection_line_col();
+    assert_eq!(anchor, (6, 0), "selection starts at the match");
+    assert_eq!(head, (6, 3), "selection ends at the match end");
+    assert_eq!(h.state().line_col(), (6, 3), "caret at selection end");
+    save_png(&mut h, "find_match");
+
+    // Esc closes and returns control to the editor. Move the caret somewhere
+    // neutral first: the find match is still selected, and typing would
+    // (correctly) replace the selection.
+    key(&h, eframe::egui::Key::Escape, false, false);
+    frames(&mut h, 2);
+    click(&mut h, 11, 0);
+    type_text(&h, "z");
+    h.step();
+    assert!(
+        h.state().line_content(11).starts_with('z'),
+        "editor edits again after esc: {:?}",
+        h.state().line_content(11)
+    );
+    key(&h, eframe::egui::Key::Z, true, false);
+    h.step();
+    assert_eq!(h.state().buffer_text(), sample, "and the edit undoes");
+}
+
+#[test]
+fn replace_all_updates_text_and_is_one_undo() {
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "replace");
+
+    key(&h, eframe::egui::Key::H, true, false);
+    frames(&mut h, 2);
+    for c in "RATIO".chars() {
+        h.event(eframe::egui::Event::Text(c.to_string()));
+        h.step();
+    }
+    // Tab to the replacement field, type the new text.
+    key(&h, eframe::egui::Key::Tab, false, false);
+    h.step();
+    for c in "SCALE".chars() {
+        h.event(eframe::egui::Event::Text(c.to_string()));
+        h.step();
+    }
+
+    h.get_by_label("Replace all").click();
+    h.step();
+    let text = h.state().buffer_text();
+    assert!(text.contains("SCALE = 0.75"), "replacement applied: {text}");
+    assert!(!text.contains("RATIO"));
+
+    // One undo restores the whole replacement.
+    key(&h, eframe::egui::Key::Z, true, false);
+    h.step();
+    assert_eq!(
+        h.state().buffer_text(),
+        sample,
+        "replace-all undoes as one group"
+    );
+    save_png(&mut h, "replace_all");
+}
+
+#[test]
+fn goto_line_and_col_jumps() {
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "goto");
+
+    key(&h, eframe::egui::Key::G, true, false);
+    frames(&mut h, 2);
+    for c in "9".chars() {
+        h.event(eframe::egui::Event::Text(c.to_string()));
+        h.step();
+    }
+    key(&h, eframe::egui::Key::Enter, false, false);
+    frames(&mut h, 2);
+    assert_eq!(h.state().line_col(), (8, 0), "line 9, col 1");
+
+    key(&h, eframe::egui::Key::G, true, false);
+    frames(&mut h, 2);
+    for c in "7:3".chars() {
+        h.event(eframe::egui::Event::Text(c.to_string()));
+        h.step();
+    }
+    key(&h, eframe::egui::Key::Enter, false, false);
+    frames(&mut h, 2);
+    assert_eq!(h.state().line_col(), (6, 2), "line 7, col 3");
+    save_png(&mut h, "goto_line");
+}
+
+#[test]
+fn workspace_search_opens_file_at_match() {
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "ws_search");
+
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(
+        workspace.path().join("needle.rs"),
+        "fn first() {}\nfn needle_here() {}\n",
+    )
+    .unwrap();
+    std::fs::write(workspace.path().join("other.rs"), "fn unrelated() {}\n").unwrap();
+    h.state_mut()
+        .start_workspace_for_test(workspace.path().to_path_buf());
+    settle(&mut h, 100);
+    assert!(h.state().workspace_ready());
+
+    key(&h, eframe::egui::Key::F, true, true);
+    frames(&mut h, 2);
+    for c in "needle_here".chars() {
+        h.event(eframe::egui::Event::Text(c.to_string()));
+        h.step();
+    }
+    settle(&mut h, 260); // debounce fires, results computed
+
+    key(&h, eframe::egui::Key::Enter, false, false);
+    frames(&mut h, 3);
+    assert!(!h.state().switcher_open());
+    let path = workspace.path().join("needle.rs").canonicalize().unwrap();
+    assert_eq!(h.state().current_path().unwrap(), path);
+    assert_eq!(h.state().line_col(), (1, 3), "caret on the workspace match");
+    save_png(&mut h, "ws_search");
+}

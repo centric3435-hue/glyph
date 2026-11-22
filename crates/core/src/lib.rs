@@ -3,7 +3,7 @@
 pub mod buffer;
 pub mod cursor;
 pub mod fs;
+pub mod search;
 
 pub mod highlight; // M2
-pub mod search; // M4
 pub mod workspace; // M3
