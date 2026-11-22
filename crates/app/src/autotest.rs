@@ -60,6 +60,15 @@ fn harness_with(sample: &str, name: &str) -> Harness<'static, Hush> {
     harness
 }
 
+fn harness_for_path(path: PathBuf) -> Harness<'static, Hush> {
+    let mut harness = Harness::builder()
+        .with_size(eframe::egui::vec2(900.0, 600.0))
+        .build_eframe(|cc| Hush::new(cc, Some(path)));
+    harness.set_pixels_per_point(1.0);
+    settle(&mut harness, 100);
+    harness
+}
+
 /// Run frames in near-realtime so the 150ms highlight debounce can fire.
 fn settle(h: &mut Harness<Hush>, ms: u64) {
     let start = Instant::now();
@@ -140,6 +149,39 @@ fn click_places_caret_immediately() {
         "caret must be exactly at the click point"
     );
     save_png(&mut h, "click_caret");
+}
+
+#[test]
+fn opens_real_highlights_fixture_and_moves_at_eof() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../testdata/highlights.py")
+        .canonicalize()
+        .unwrap();
+    let mut h = harness_for_path(path);
+    assert_eq!(h.state().line_count(), 148);
+
+    key(&h, eframe::egui::Key::End, true, false);
+    frames(&mut h, 2);
+    assert_eq!(h.state().line_col(), (147, 10));
+
+    key(&h, eframe::egui::Key::ArrowDown, false, false);
+    frames(&mut h, 2);
+    assert!(h.state().line_col().0 <= 147);
+    save_png(&mut h, "real_highlights_eof");
+}
+
+#[test]
+fn deleting_entire_multiline_file_paints_same_frame_safely() {
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "delete_all");
+    key(&h, eframe::egui::Key::A, true, false);
+    key(&h, eframe::egui::Key::Backspace, false, false);
+    // Both actions reach the editor in this single frame; paint must use the
+    // now-empty document's line count rather than the previous frame's count.
+    h.step();
+    assert_eq!(h.state().buffer_text(), "");
+    assert_eq!(h.state().line_count(), 0);
+    save_png(&mut h, "delete_all");
 }
 
 #[test]

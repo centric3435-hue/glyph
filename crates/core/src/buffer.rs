@@ -102,6 +102,12 @@ impl Buffer {
 
     /// Contents of line `i` without the trailing newline.
     pub fn line(&self, i: usize) -> String {
+        // Rendering asks for one virtual empty row in an empty document.
+        // Also guard against stale viewport row indices during edits that
+        // remove the final newline/line between layout and paint.
+        if i >= self.line_count() {
+            return String::new();
+        }
         let mut s = self.rope.line(i).to_string();
         while s.ends_with('\n') || s.ends_with('\r') {
             s.pop();
@@ -324,6 +330,10 @@ mod tests {
         assert_eq!(buf("a\nb\nc\n").line_count(), 3);
         assert_eq!(buf("a\nb\nc").line_count(), 3);
         assert_eq!(buf("").line_count(), 0);
+        assert_eq!(buf("").line(0), "");
+        assert_eq!(buf("").line(1), "");
+        assert_eq!(buf("only line").line(1), "");
+        assert_eq!(buf("only line\n").line(1), "");
     }
 
     #[test]
@@ -345,6 +355,15 @@ mod tests {
         assert_eq!(b.char_of(1, 3), 9);
         assert_eq!(b.char_of(0, 99), 5); // clamped to line end
         assert_eq!(b.char_of(99, 0), 11); // clamped to last line
+    }
+
+    #[test]
+    fn line_col_at_eof_with_trailing_newline_is_safe() {
+        let b = buf("\n");
+        assert_eq!(b.line_col(b.len_chars()), (0, 0));
+
+        let b = buf("hello\n");
+        assert_eq!(b.line_col(b.len_chars()), (0, 5));
     }
 
     #[test]

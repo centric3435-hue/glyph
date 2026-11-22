@@ -243,6 +243,12 @@ pub fn show(
 
     reveal_cursor(state, buffer, &m, viewport);
 
+    // Input above may have removed or added lines. Don't paint using the
+    // pre-edit count: deleting a large selection could otherwise request
+    // rows which no longer exist in the rope during this same frame.
+    let paint_line_count = buffer.line_count().max(1);
+    let paint_gutter_w = gutter_width(&m, paint_line_count);
+
     // ---- paint -------------------------------------------------------------
     let painter = ui.painter_at(rect);
     paint_selection(
@@ -251,8 +257,8 @@ pub fn show(
         &painter,
         &m,
         rect,
-        gutter_w,
-        total_lines,
+        paint_gutter_w,
+        paint_line_count,
         theme,
     );
     paint_text(
@@ -262,8 +268,8 @@ pub fn show(
         &painter,
         &m,
         rect,
-        gutter_w,
-        total_lines,
+        paint_gutter_w,
+        paint_line_count,
         theme,
         spans.as_deref().map(|v| v.as_slice()),
     );
@@ -273,8 +279,8 @@ pub fn show(
         &painter,
         &m,
         rect,
-        gutter_w,
-        total_lines,
+        paint_gutter_w,
+        paint_line_count,
         theme,
     );
 

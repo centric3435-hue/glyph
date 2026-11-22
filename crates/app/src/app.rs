@@ -153,6 +153,10 @@ impl Hush {
         self.buffer.line_col(self.editor.cursor_head())
     }
 
+    pub(crate) fn line_count(&self) -> usize {
+        self.buffer.line_count()
+    }
+
     pub(crate) fn line_content(&self, i: usize) -> String {
         self.buffer.line(i)
     }
