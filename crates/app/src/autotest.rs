@@ -1248,3 +1248,167 @@ fn browser_hides_dot_entries_and_lists_only_folders_for_workspaces() {
     );
     save_png(&mut h, "browser_workspace_folders_only");
 }
+
+// ---- Deep QA sweep -----------------------------------------------------------
+
+#[test]
+fn editing_navigation_and_selection_sweep() {
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "sweep_edit");
+
+    // Type two lines, check structure.
+    type_text(&h, "ab");
+    key(&h, eframe::egui::Key::Enter, false, false);
+    type_text(&h, "cd");
+    frames(&mut h, 2);
+    assert_eq!(h.state().line_content(0), "ab", "first line keeps its text");
+    assert!(
+        h.state().line_content(1).starts_with("cd"),
+        "enter created a second line with the typed text: {:?}",
+        h.state().line_content(1)
+    );
+    save_png(&mut h, "sweep_edit_1");
+}
+
+#[test]
+fn home_end_selection_and_replace_typing() {
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "sweep_sel");
+    click(&mut h, 6, 0); // start of "MAX = 42"
+
+    key(&h, eframe::egui::Key::End, false, false);
+    frames(&mut h, 2);
+    assert_eq!(h.state().line_col(), (6, 8), "End reaches line end");
+
+    // Select "42" with Shift+Left twice, then overwrite it.
+    key(&h, eframe::egui::Key::ArrowLeft, false, true);
+    key(&h, eframe::egui::Key::ArrowLeft, false, true);
+    frames(&mut h, 2);
+    assert!(h.state().selection_line_col().0 != h.state().selection_line_col().1);
+    type_text(&h, "7");
+    h.step();
+    assert_eq!(
+        h.state().line_content(6),
+        "MAX = 7",
+        "typing replaces selection"
+    );
+
+    key(&h, eframe::egui::Key::Z, true, false);
+    h.step();
+    assert_eq!(h.state().line_content(6), "MAX = 42", "undo restores");
+    save_png(&mut h, "sweep_sel");
+}
+
+#[test]
+fn goto_out_of_bounds_and_garbage_is_safe() {
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "sweep_goto");
+
+    key(&h, eframe::egui::Key::G, true, false);
+    frames(&mut h, 2);
+    for c in "9999".chars() {
+        h.event(eframe::egui::Event::Text(c.to_string()));
+        h.step();
+    }
+    key(&h, eframe::egui::Key::Enter, false, false);
+    frames(&mut h, 2);
+    assert_eq!(
+        h.state().line_col().0,
+        21,
+        "clamped to the last line (22 lines)"
+    );
+
+    key(&h, eframe::egui::Key::G, true, false);
+    frames(&mut h, 2);
+    for c in "abc".chars() {
+        h.event(eframe::egui::Event::Text(c.to_string()));
+        h.step();
+    }
+    key(&h, eframe::egui::Key::Enter, false, false);
+    frames(&mut h, 2);
+    // Garbage stays in the overlay, harmless; escape out.
+    key(&h, eframe::egui::Key::Escape, false, false);
+    frames(&mut h, 2);
+    type_text(&h, "z");
+    h.step();
+    assert_eq!(h.state().line_content(21).starts_with('z'), true);
+    save_png(&mut h, "sweep_goto");
+}
+
+#[test]
+fn palette_command_opens_find_overlay() {
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "sweep_palette_cmd");
+    key(&h, eframe::egui::Key::P, true, true);
+    frames(&mut h, 2);
+    for c in "find in".chars() {
+        h.event(eframe::egui::Event::Text(c.to_string()));
+        h.step();
+    }
+    key(&h, eframe::egui::Key::Enter, false, false);
+    frames(&mut h, 2);
+    assert!(h.state().find_open(), "palette ran 'Find in file'");
+    key(&h, eframe::egui::Key::Escape, false, false);
+    frames(&mut h, 2);
+    assert!(!h.state().find_open());
+}
+
+#[test]
+fn browser_left_arrow_goes_up() {
+    let sample = sample_py();
+    let (mut h, _config) = harness_with_fresh_config(&sample, "sweep_browser_up");
+
+    let root = tempfile::Builder::new()
+        .prefix("glyphup")
+        .tempdir()
+        .unwrap();
+    std::fs::create_dir_all(root.path().join("sub")).unwrap();
+    std::fs::write(root.path().join("sub/x.py"), "x = 1\n").unwrap();
+    h.state_mut()
+        .start_workspace_for_test(root.path().to_path_buf());
+    settle(&mut h, 100);
+
+    key(&h, eframe::egui::Key::O, true, false);
+    frames(&mut h, 2);
+    h.state_mut().set_browser_filter("sub");
+    frames(&mut h, 2);
+    key(&h, eframe::egui::Key::ArrowRight, false, false);
+    frames(&mut h, 2);
+    let inside = h.state().browser_dir_display();
+
+    key(&h, eframe::egui::Key::ArrowLeft, false, false);
+    frames(&mut h, 2);
+    let up = h.state().browser_dir_display();
+    assert_ne!(inside, up, "left arrow navigated up one level");
+    save_png(&mut h, "sweep_browser_up");
+}
+
+#[test]
+fn switcher_path_rows_are_readable() {
+    let sample = sample_py();
+    let (mut h, _config) = harness_with_fresh_config(&sample, "sweep_rows");
+
+    let root = tempfile::Builder::new()
+        .prefix("glyphrows")
+        .tempdir()
+        .unwrap();
+    let deep = root
+        .path()
+        .join("a/very/deeply/nested/directory/tree/for/testing/purposes");
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(
+        deep.join("a_really_long_filename_for_row_testing.rs"),
+        "fn x() {}\n",
+    )
+    .unwrap();
+    std::fs::write(root.path().join("short.rs"), "fn y() {}\n").unwrap();
+    h.state_mut()
+        .start_workspace_for_test(root.path().to_path_buf());
+    settle(&mut h, 150);
+
+    key(&h, eframe::egui::Key::P, true, false);
+    frames(&mut h, 2);
+    let results = h.state_mut().switcher_results();
+    assert!(!results.is_empty(), "files indexed: {results:?}");
+    save_png(&mut h, "switcher_long_paths");
+}

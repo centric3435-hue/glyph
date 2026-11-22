@@ -348,6 +348,62 @@ fn faded_backdrop(_theme: &Theme, base_alpha: f32, t: f32) -> Color32 {
     Color32::from_black_alpha((base_alpha * t) as u8)
 }
 
+/// One-line file row: parent directory dimmed, filename bright, head-
+/// truncated so rows never wrap into two lines.
+fn file_row_text(
+    display: &str,
+    theme: &Theme,
+    selected: bool,
+    max_chars: usize,
+) -> egui::text::LayoutJob {
+    let (parent, name) = match display.rsplit_once('/') {
+        Some((p, n)) => (format!("{p}/"), n.to_string()),
+        None => (String::new(), display.to_string()),
+    };
+    let name_chars = name.chars().count();
+    let parent_budget = max_chars.saturating_sub(name_chars);
+    let parent_short = fit_head(&parent, parent_budget);
+
+    let name_color = if selected { theme.fg } else { theme.fg };
+    let mut job = egui::text::LayoutJob::default();
+    if !parent_short.is_empty() {
+        job.append(
+            &parent_short,
+            0.0,
+            egui::text::TextFormat::simple(theme.font_id(), theme.muted),
+        );
+    }
+    job.append(
+        &fit_head(&name, max_chars),
+        0.0,
+        egui::text::TextFormat::simple(theme.font_id(), name_color),
+    );
+    job
+}
+
+/// Keep the tail (the significant end of a path), prefix with an ellipsis.
+fn fit_head(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    if max_chars <= 1 {
+        return "…".to_string();
+    }
+    let keep = max_chars - 1;
+    let tail: String = text.chars().skip(count - keep).collect();
+    format!("…{tail}")
+}
+
+/// Strip Windows' canonical `\\?\` prefix for display purposes. The real
+/// path still uses it for filesystem calls.
+fn clean_path_display(path: &Path) -> String {
+    let text = path.display().to_string();
+    text.strip_prefix(r"\\?\")
+        .map(|stripped| stripped.to_string())
+        .unwrap_or(text)
+}
+
 pub struct Glyph {
     theme: Theme,
     buffer: Buffer,
@@ -644,8 +700,12 @@ impl Glyph {
                 if self.browser.workspace_mode && !entry.is_dir {
                     return false;
                 }
-                let is_parent = entry.name == "..";
-                let is_hidden = entry.name.starts_with('.') && !is_parent;
+                // ".." is handled separately below: it must stay visible
+                // under any filter, without stealing the top selection.
+                if entry.name == ".." {
+                    return false;
+                }
+                let is_hidden = entry.name.starts_with('.');
                 if is_hidden && !filtering {
                     return false;
                 }
@@ -653,6 +713,22 @@ impl Glyph {
             })
             .cloned()
             .collect();
+
+        // The way back out: pinned first normally, pushed to the end while
+        // filtering so Enter picks the actual match.
+        if let Some(parent) = self
+            .browser
+            .entries
+            .iter()
+            .find(|entry| entry.name == "..")
+            .cloned()
+        {
+            if filtering {
+                out.push(parent);
+            } else {
+                out.insert(0, parent);
+            }
+        }
 
         if let Some(target) = self.browser_path_target() {
             out.insert(
@@ -714,6 +790,7 @@ impl Glyph {
         let down = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown));
         let up = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp));
         let right = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight));
+        let left = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft));
         let enter = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
         let ctrl_enter = ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Enter));
         let back = ui.input(|i| i.key_pressed(Key::Backspace));
@@ -725,9 +802,9 @@ impl Glyph {
             self.browser.selected = (self.browser.selected + count - 1) % count;
         }
 
-        // Backspace navigates up only when the filter is empty (otherwise
-        // it's text editing).
-        if back && self.browser.filter.is_empty() {
+        // ← goes up a level, like a file manager. Backspace too, but only
+        // when the filter is empty (otherwise it's text editing).
+        if left || (back && self.browser.filter.is_empty()) {
             if let Some(parent) = self.browser.dir.parent().map(|p| p.to_path_buf()) {
                 if parent != self.browser.dir {
                     self.browser.dir = parent;
@@ -798,7 +875,7 @@ impl Glyph {
         } else {
             "Open file"
         };
-        let dir_display = self.browser.dir.display().to_string();
+        let dir_display = clean_path_display(&self.browser.dir);
         let mut clicked: Option<usize> = None;
 
         let frame = Frame::NONE
@@ -859,9 +936,9 @@ impl Glyph {
                 }
                 ui.add_space(8.0);
                 let footer = if self.browser.workspace_mode {
-                    "↑↓ select   → enter dir   ↵ open/set   ⌃↵ set this dir   esc close"
+                    "↑↓ select   → enter dir   ← up   ↵ open/set   ⌃↵ set this dir   esc close"
                 } else {
-                    "↑↓ select   → enter dir   ↵ open    esc close"
+                    "↑↓ select   → enter dir   ← up   ↵ open    esc close"
                 };
                 ui.label(egui::RichText::new(footer).small().color(self.theme.muted));
             });
@@ -1055,16 +1132,22 @@ impl Glyph {
                                 let selected = index == self.palette.selected;
                                 let mut row_clicked = false;
                                 ui.horizontal(|ui| {
-                                    let response = ui.selectable_label(
-                                        selected,
-                                        egui::RichText::new(entry.label())
-                                            .font(self.theme.font_id())
-                                            .color(if selected {
-                                                self.theme.fg
-                                            } else {
-                                                self.theme.muted
-                                            }),
-                                    );
+                                    let text = match entry {
+                                        PaletteEntry::Command { .. } => egui::WidgetText::from(
+                                            egui::RichText::new(entry.label())
+                                                .font(self.theme.font_id())
+                                                .color(if selected {
+                                                    self.theme.fg
+                                                } else {
+                                                    self.theme.fg
+                                                }),
+                                        ),
+                                        PaletteEntry::File(file) => {
+                                            file_row_text(&file.display, &self.theme, selected, 62)
+                                                .into()
+                                        }
+                                    };
+                                    let response = ui.selectable_label(selected, text);
                                     if response.clicked() {
                                         row_clicked = true;
                                     }
@@ -1784,14 +1867,10 @@ impl Glyph {
                 } else {
                     for (index, file) in matches.iter().enumerate() {
                         let selected = index == self.switcher.selected;
-                        let text = egui::RichText::new(&file.display)
-                            .font(self.theme.font_id())
-                            .color(if selected {
-                                self.theme.fg
-                            } else {
-                                self.theme.muted
-                            });
-                        let response = ui.selectable_label(selected, text);
+                        let response = ui.selectable_label(
+                            selected,
+                            file_row_text(&file.display, &self.theme, selected, 64),
+                        );
                         if response.clicked() {
                             chosen = Some(file.path.clone());
                         }
@@ -2020,6 +2099,10 @@ impl Glyph {
 
     pub(crate) fn browser_open(&self) -> bool {
         self.browser.open
+    }
+
+    pub(crate) fn find_open(&self) -> bool {
+        self.search.find_open
     }
 
     pub(crate) fn browser_dir_display(&self) -> String {

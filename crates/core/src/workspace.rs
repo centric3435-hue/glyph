@@ -69,6 +69,14 @@ impl WorkspaceIndex {
             if !entry.file_type().is_some_and(|kind| kind.is_file()) {
                 continue;
             }
+            // The switcher is for code, not for every artefact in the tree:
+            // skip binaries, caches, lock files, extensionless junk.
+            let Some(name) = entry.file_name().to_str() else {
+                continue;
+            };
+            if !is_indexable_file(name) {
+                continue;
+            }
             let path = entry.path().to_path_buf();
             let Ok(relative) = path.strip_prefix(&root) else {
                 continue;
@@ -162,22 +170,192 @@ fn is_noisy_dir(entry: &DirEntry) -> bool {
     if !entry.file_type().is_some_and(|kind| kind.is_dir()) {
         return false;
     }
-    entry.file_name().to_str().is_some_and(|name| {
-        matches!(
-            name,
-            ".git"
-                | "node_modules"
-                | "target"
-                | ".venv"
-                | "venv"
-                | "dist"
-                | "build"
-                | "out"
-                | ".next"
-                | "coverage"
-                | "__pycache__"
-        )
-    })
+    let Some(name) = entry.file_name().to_str() else {
+        return false;
+    };
+    // Case-insensitive: Windows trees are full of "Local Storage",
+    // "Cache", ".GIT" variants that would otherwise flood the index.
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        ".git"
+            | "node_modules"
+            | "bower_components"
+            | "target"
+            | ".venv"
+            | "venv"
+            | "env" // python virtualenvs are often just "env"
+            | "dist"
+            | "build"
+            | "out"
+            | ".next"
+            | ".nuxt"
+            | ".svelte-kit"
+            | "coverage"
+            | "__pycache__"
+            | "pods"
+            | "deriveddata"
+            | ".build"
+            | "site-packages"
+            | ".gradle"
+            | ".idea"
+            | ".cache"
+            | "caches"
+            | "cache"
+            | "cacheddata"
+            | "code cache"
+            | "gpucache"
+            | "local storage"
+            | "indexeddb"
+            | "service worker"
+            | "crashpad"
+            | "leveldb"
+            | "shadercache"
+    )
+}
+
+/// What the workspace index should contain: source and text files a code
+/// editor can actually open. Everything else (leveldb LOCK files, `_rels`
+/// metadata, browser caches, binaries) is noise in the Ctrl+P list, and
+/// skipping it during the scan also makes indexing much faster.
+pub fn is_indexable_file(name: &str) -> bool {
+    const EXTENSIONS: &[&str] = &[
+        "rs",
+        "py",
+        "pyi",
+        "ipynb",
+        "js",
+        "mjs",
+        "cjs",
+        "jsx",
+        "ts",
+        "tsx",
+        "mts",
+        "cts",
+        "vue",
+        "svelte",
+        "json",
+        "jsonc",
+        "json5",
+        "html",
+        "htm",
+        "css",
+        "scss",
+        "sass",
+        "less",
+        "md",
+        "markdown",
+        "txt",
+        "rst",
+        "java",
+        "kt",
+        "kts",
+        "c",
+        "h",
+        "cc",
+        "cpp",
+        "cxx",
+        "hpp",
+        "cs",
+        "fs",
+        "go",
+        "rb",
+        "php",
+        "pl",
+        "pm",
+        "lua",
+        "ex",
+        "exs",
+        "erl",
+        "hrl",
+        "hs",
+        "ml",
+        "mli",
+        "clj",
+        "cljs",
+        "sql",
+        "sh",
+        "bash",
+        "zsh",
+        "fish",
+        "ps1",
+        "psm1",
+        "bat",
+        "cmd",
+        "toml",
+        "yaml",
+        "yml",
+        "xml",
+        "ini",
+        "cfg",
+        "conf",
+        "properties",
+        "gradle",
+        "cmake",
+        "make",
+        "lock",
+        "env",
+        "gitignore",
+        "gitattributes",
+        "dockerignore",
+        "editorconfig",
+        "svg",
+        "proto",
+        "graphql",
+        "gql",
+        "tf",
+        "tfvars",
+        "hcl",
+        "nix",
+        "zig",
+        "dart",
+        "swift",
+        "r",
+        "jl",
+        "asm",
+        "s",
+        "vb",
+        "vbs",
+        "pas",
+        "d",
+        "nim",
+        "cr",
+        "sol",
+    ];
+    const FILENAMES: &[&str] = &[
+        "makefile",
+        "gnumakefile",
+        "dockerfile",
+        "containerfile",
+        "procfile",
+        "rakefile",
+        "gemfile",
+        "cmakelists.txt",
+        "justfile",
+        "license",
+        "licence",
+        "notice",
+        "readme",
+        "changelog",
+        "authors",
+        "contributing",
+    ];
+
+    let lower = name.to_ascii_lowercase();
+    if FILENAMES.contains(&lower.as_str()) {
+        return true;
+    }
+    // Dotfiles: only the config kinds an editor might genuinely open.
+    if lower.starts_with('.') {
+        return matches!(
+            lower.as_str(),
+            ".env" | ".gitignore" | ".gitattributes" | ".dockerignore" | ".editorconfig"
+        );
+    }
+    match lower.rsplit_once('.') {
+        Some((_, ext)) => EXTENSIONS.contains(&ext),
+        None => false,
+    }
 }
 
 /// Subsequence fuzzy score. Rewards word starts and consecutive matches,
@@ -305,5 +483,63 @@ mod tests {
         let file = temp.path().join("file.rs");
         fs::write(&file, "").unwrap();
         assert!(WorkspaceIndex::scan(&file).is_err());
+    }
+}
+
+#[cfg(test)]
+mod index_hygiene_tests {
+    use super::*;
+
+    #[test]
+    fn allowlist_keeps_code_and_drops_artifacts() {
+        for keep in [
+            "main.rs",
+            "app.py",
+            "index.ts",
+            "README.md",
+            "Makefile",
+            "Dockerfile",
+            ".gitignore",
+            "Cargo.toml",
+            "notes.txt",
+        ] {
+            assert!(is_indexable_file(keep), "should index {keep}");
+        }
+        for drop in [
+            "LOCK",
+            "_rels",
+            "._meta",
+            "image.png",
+            "song.mp3",
+            ".DS_Store",
+            "binary.exe",
+            "data.db",
+            "photo.jpeg",
+        ] {
+            assert!(!is_indexable_file(drop), "should skip {drop}");
+        }
+    }
+
+    #[test]
+    fn scan_skips_browser_storage_and_metadata_junk() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("app/src")).unwrap();
+        fs::write(root.join("app/src/main.rs"), "fn main() {}").unwrap();
+        fs::create_dir_all(root.join("app/Local Storage/leveldb")).unwrap();
+        fs::write(root.join("app/Local Storage/leveldb/LOCK"), "x").unwrap();
+        fs::create_dir_all(root.join("app/Cache/pycache")).unwrap();
+        fs::write(root.join("app/Cache/pycache/index.py"), "x = 1").unwrap();
+        fs::create_dir_all(root.join("app/docs")).unwrap();
+        fs::write(root.join("app/docs/_rels"), "<xml/>").unwrap();
+        fs::write(root.join("app/.DS_Store"), "junk").unwrap();
+
+        let index = WorkspaceIndex::scan(root).unwrap();
+        let names: Vec<_> = index.files().iter().map(|f| f.display.as_str()).collect();
+        assert_eq!(
+            names,
+            ["app/src/main.rs"],
+            "only real code is indexed: {names:?}"
+        );
     }
 }
