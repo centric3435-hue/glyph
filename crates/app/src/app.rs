@@ -19,7 +19,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const HIGHLIGHT_DEBOUNCE: Duration = Duration::from_millis(150);
 const AUTOSAVE_DEBOUNCE: Duration = Duration::from_millis(500);
-const SAVED_FLASH: Duration = Duration::from_millis(1200);
 const RECENT_LIMIT: usize = 200;
 const SWITCHER_LIMIT: usize = 12;
 const WS_SEARCH_MAX_MATCHES: usize = 200;
@@ -701,7 +700,6 @@ pub struct Glyph {
     /// Text revision the last queued save was taken from.
     save_rev: u64,
     dirty_at: Option<Instant>,
-    saved_at: Option<Instant>,
     was_focused: bool,
     last_edit: Option<Instant>,
     workspace_worker: WorkspaceWorker,
@@ -766,7 +764,6 @@ impl Glyph {
             save_seq: 0,
             save_rev: 0,
             dirty_at: None,
-            saved_at: None,
             was_focused: true,
             last_edit: None,
             workspace_worker: WorkspaceWorker::new(),
@@ -809,14 +806,6 @@ impl Glyph {
             app.editor.goto_char(caret.min(app.buffer.len_chars()));
         }
         app
-    }
-
-    fn file_label(&self) -> String {
-        self.buffer
-            .path()
-            .and_then(|p| p.file_name())
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "untitled".to_string())
     }
 
     fn toggle_theme(&mut self, ctx: &egui::Context) {
@@ -2518,7 +2507,6 @@ impl Glyph {
                 self.buffer.set_path(Some(path.clone()));
                 self.buffer.set_clean();
                 self.error = None;
-                self.saved_at = Some(Instant::now());
                 if !self.is_draft(&path) {
                     self.record_open(&path);
                 }
@@ -2624,10 +2612,12 @@ impl Glyph {
     }
 
     /// Borderless windows have no title bar; this invisible strip is the
-    /// grab handle (and double-click maximises). Nine pixels of calm.
+    /// grab handle (and double-click maximises). Nine pixels of calm — no
+    /// separator line, so it reads as empty space.
     fn drag_strip(&mut self, ui: &mut egui::Ui) {
         egui::Panel::top("glyph-drag")
             .exact_size(9.0)
+            .show_separator_line(false)
             .frame(egui::Frame::NONE.fill(self.theme.bg))
             .show(ui, |ui| {
                 let response = ui.allocate_exact_size(
@@ -2642,44 +2632,6 @@ impl Glyph {
                     ui.ctx()
                         .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
                 }
-            });
-    }
-
-    fn status_strip(&self, ui: &mut egui::Ui) {
-        let (line, col) = self.buffer.line_col(self.editor.cursor.head);
-        egui::Panel::bottom("status")
-            .exact_size(26.0)
-            .frame(
-                egui::Frame::NONE
-                    .fill(self.theme.bg)
-                    .inner_margin(egui::Margin {
-                        left: 16,
-                        right: 16,
-                        top: 0,
-                        bottom: 0,
-                    }),
-            )
-            .show(ui, |ui| {
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    let muted = |s: String| egui::RichText::new(s).small().color(self.theme.muted);
-
-                    ui.label(muted(self.file_label()));
-                    if let Some(ws) = self.workspace_root.as_ref().and_then(|p| p.file_name()) {
-                        ui.label(muted(format!("· {}", ws.to_string_lossy())));
-                    }
-                    if self.buffer.dirty() {
-                        ui.label(egui::RichText::new("●").small().color(self.theme.accent));
-                    } else if self.saved_at.is_some_and(|t| t.elapsed() < SAVED_FLASH) {
-                        ui.label(egui::RichText::new("saved").small().color(self.theme.muted));
-                        ui.ctx().request_repaint_after(Duration::from_millis(200));
-                    }
-                    ui.label(muted(format!("Ln {}, Col {}", line + 1, col + 1)));
-                    ui.label(muted(format!("{} lines", self.buffer.line_count())));
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(muted(format!("{} · glyph 0.6.0", self.theme.name.label())));
-                    });
-                });
             });
     }
 }
@@ -2999,7 +2951,6 @@ impl eframe::App for Glyph {
 
         // Borderless window: a whisper-thin strip at the top drags it.
         self.drag_strip(ui);
-        self.status_strip(ui);
         let overlay_open = self.switcher.open
             || self.palette.open
             || self.browser.open
@@ -3060,7 +3011,6 @@ impl eframe::App for Glyph {
                         && self.buffer.path() == Some(path.as_path()) =>
                 {
                     self.buffer.set_clean();
-                    self.saved_at = Some(Instant::now());
                     save_session(self);
                 }
                 Ok(()) => {}
