@@ -695,11 +695,14 @@ pub struct Glyph {
     editor: EditorState,
     highlight: HighlightHandle,
     save_worker: SaveHandle,
-    /// Bumped on every edit; a background save only marks the buffer clean
-    /// if its revision still matches.
+    /// Bumped on every save request; a background save only marks the
+    /// buffer clean if its revision still matches.
     save_seq: u64,
+    /// Text revision the last queued save was taken from.
+    save_rev: u64,
     dirty_at: Option<Instant>,
     saved_at: Option<Instant>,
+    was_focused: bool,
     last_edit: Option<Instant>,
     workspace_worker: WorkspaceWorker,
     workspace: Option<WorkspaceIndex>,
@@ -761,8 +764,10 @@ impl Glyph {
             highlight: HighlightHandle::new(),
             save_worker: SaveHandle::new(),
             save_seq: 0,
+            save_rev: 0,
             dirty_at: None,
             saved_at: None,
+            was_focused: true,
             last_edit: None,
             workspace_worker: WorkspaceWorker::new(),
             workspace: None,
@@ -2403,10 +2408,7 @@ impl Glyph {
         let Some(path) = self.ensure_save_path() else {
             return;
         };
-        self.save_seq += 1;
-        let rev = self.save_seq;
-        self.save_worker
-            .save(path, self.buffer.rope_snapshot(), rev);
+        let rev = self.enqueue_save(path);
         if let Some((path, result)) = self.save_worker.wait_for(rev) {
             self.finish_save(path, result);
         }
@@ -2421,8 +2423,18 @@ impl Glyph {
         let Some(path) = self.ensure_save_path() else {
             return;
         };
+        self.enqueue_save(path);
+    }
+
+    /// Tag a write with a unique id and remember the text revision it came
+    /// from, so a stale completion can never mark newer text clean.
+    fn enqueue_save(&mut self, path: PathBuf) -> u64 {
+        self.save_seq += 1;
+        self.save_rev = self.buffer.revision();
+        let rev = self.save_seq;
         self.save_worker
-            .save(path, self.buffer.rope_snapshot(), self.save_seq);
+            .save(path, self.buffer.rope_snapshot(), rev);
+        rev
     }
 
     /// The file's path — or a fresh draft for an untitled buffer, so even an
@@ -2493,10 +2505,7 @@ impl Glyph {
     }
 
     fn save_to(&mut self, path: PathBuf) {
-        self.save_seq += 1;
-        let rev = self.save_seq;
-        self.save_worker
-            .save(path, self.buffer.rope_snapshot(), rev);
+        let rev = self.enqueue_save(path);
         if let Some((path, result)) = self.save_worker.wait_for(rev) {
             self.finish_save(path, result);
         }
@@ -2625,7 +2634,7 @@ impl Glyph {
                     egui::vec2(ui.available_width(), 9.0),
                     egui::Sense::click_and_drag(),
                 );
-                if response.1.dragged() {
+                if response.1.drag_started() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }
                 if response.1.double_clicked() {
@@ -3021,6 +3030,14 @@ impl eframe::App for Glyph {
             self.find_cache = None; // the text changed; matches move
         }
 
+        // Leaving the window saves immediately — alt-tab right after typing
+        // must not leave the last sentence in memory.
+        let focused = ui.input(|i| i.focused);
+        if !focused && self.was_focused {
+            self.flush_save();
+        }
+        self.was_focused = focused;
+
         // Autosave: half a second after typing pauses, hand the worker a rope
         // snapshot. Writes never block a frame.
         if self.buffer.dirty() {
@@ -3037,7 +3054,11 @@ impl eframe::App for Glyph {
         }
         for (rev, path, result) in self.save_worker.poll() {
             match result {
-                Ok(()) if rev == self.save_seq && self.buffer.path() == Some(path.as_path()) => {
+                Ok(())
+                    if rev == self.save_seq
+                        && self.buffer.revision() == self.save_rev
+                        && self.buffer.path() == Some(path.as_path()) =>
+                {
                     self.buffer.set_clean();
                     self.saved_at = Some(Instant::now());
                     save_session(self);

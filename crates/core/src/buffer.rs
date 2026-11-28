@@ -58,6 +58,10 @@ pub struct Buffer {
     undo: Vec<Edit>,
     redo: Vec<Edit>,
     dirty: bool,
+    /// Bumped on every change to the text. Autosave compares it with the
+    /// revision its snapshot was taken from, so a write that raced an edit
+    /// can never mark newer text as saved.
+    revision: u64,
 }
 
 impl Buffer {
@@ -68,6 +72,7 @@ impl Buffer {
             undo: Vec::new(),
             redo: Vec::new(),
             dirty: false,
+            revision: 0,
         }
     }
 
@@ -79,6 +84,7 @@ impl Buffer {
             undo: Vec::new(),
             redo: Vec::new(),
             dirty: false,
+            revision: 0,
         })
     }
 
@@ -195,6 +201,7 @@ impl Buffer {
     /// (possibly coalesced) undo step; clears the redo stack.
     /// Returns true when this edit started a NEW undo group.
     pub fn edit(&mut self, start: usize, end: usize, inserted: &str) -> bool {
+        self.revision = self.revision.wrapping_add(1);
         let len = self.len_chars();
         let start = start.min(len);
         let end = end.min(len).max(start);
@@ -240,6 +247,7 @@ impl Buffer {
     /// `removed` (what was there) became `inserted` (what is there now).
     pub fn undo(&mut self) -> Option<Edit> {
         let e = self.undo.pop()?;
+        self.revision = self.revision.wrapping_add(1);
         self.redo.push(e.clone());
         let applied = e.inverse();
         self.apply_edit(&applied);
@@ -249,6 +257,7 @@ impl Buffer {
     /// Redo one edit group. Returns the *applied* change, same contract.
     pub fn redo(&mut self) -> Option<Edit> {
         let e = self.redo.pop()?;
+        self.revision = self.revision.wrapping_add(1);
         self.undo.push(e.clone());
         self.apply_edit(&e);
         Some(e)
@@ -270,6 +279,11 @@ impl Buffer {
 
     pub fn set_clean(&mut self) {
         self.dirty = false;
+    }
+
+    /// Monotonic text revision, bumped by every edit, undo and redo.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn path(&self) -> Option<&Path> {

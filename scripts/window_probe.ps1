@@ -12,8 +12,8 @@ public class Win32 {
 }
 "@
 
-$p = Start-Process "$env:LOCALAPPDATA\Programs\glyph\glyph.exe" -PassThru
-Start-Sleep -Seconds 3
+$p = Get-Process glyph -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+if (-not $p) { $p = Start-Process "$env:LOCALAPPDATA\Programs\glyph\glyph.exe" -PassThru; Start-Sleep -Seconds 3 }
 $h = $p.MainWindowHandle
 if ($h -eq [IntPtr]::Zero) { $h = [Win32]::FindWindow($null, "glyph") }
 "handle: $h"
