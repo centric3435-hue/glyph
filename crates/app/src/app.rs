@@ -353,7 +353,7 @@ fn command_list() -> &'static [CommandDef] {
             },
             CommandDef {
                 label: "Toggle terminal",
-                shortcut: "Ctrl+`",
+                shortcut: "Ctrl+T",
                 run: |glyph, ctx| glyph.toggle_terminal(ctx),
             },
             CommandDef {
@@ -3580,7 +3580,10 @@ impl eframe::App for Glyph {
     fn ui(&mut self, ui: &mut eframe::egui::Ui, _frame: &mut eframe::Frame) {
         // The terminal owns the keyboard while focused; only its toggle is
         // global. Input is consumed here, before every app shortcut.
-        if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Backtick)) {
+        // Ctrl+T opens/closes it; Ctrl+` remains an alias.
+        if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::T))
+            || ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Backtick))
+        {
             self.toggle_terminal(ui.ctx());
         }
         self.handle_terminal_input(ui);

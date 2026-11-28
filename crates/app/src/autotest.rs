@@ -1594,9 +1594,9 @@ fn terminal_drawer_renders_and_takes_input() {
     );
     assert_eq!(captured.last(), Some(&b'\r'), "Enter sent CR");
 
-    key(&h, eframe::egui::Key::Backtick, true, false);
+    key(&h, eframe::egui::Key::T, true, false);
     frames(&mut h, 2);
-    assert!(!h.state().terminal_open(), "Ctrl+` hides the drawer");
+    assert!(!h.state().terminal_open(), "Ctrl+T hides the drawer");
 }
 
 #[test]
