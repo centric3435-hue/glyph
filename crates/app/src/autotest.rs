@@ -1051,33 +1051,54 @@ fn reveal_in_file_pilot_reports_missing_exe_quietly() {
 // ---- Project search: one bar, every depth ------------------------------------
 
 #[test]
-fn file_finder_shows_nothing_until_typing() {
+fn file_finder_lists_workspace_files_immediately() {
     let sample = sample_py();
-    let (mut h, _config) = harness_with_fresh_config(&sample, "finder_empty");
+    let (mut h, _config) = harness_with_fresh_config(&sample, "finder_list");
     let root = tempfile::Builder::new()
-        .prefix("glyphfindempty")
+        .prefix("glyphfindlist")
         .tempdir()
         .unwrap();
-    std::fs::write(root.path().join("noise.rs"), "fn n() {}\n").unwrap();
+    for (name, body) in [
+        ("main.py", "print(1)\n"),
+        ("Main.java", "class Main {}\n"),
+        ("notes.md", "# notes\n"),
+        ("readme.txt", "hello\n"),
+        ("noise.rs", "fn n() {}\n"),
+    ] {
+        std::fs::write(root.path().join(name), body).unwrap();
+    }
+
     h.state_mut()
         .start_workspace_for_test(root.path().to_path_buf());
-    settle(&mut h, 120);
+    let start = Instant::now();
+    while !h.state().workspace_ready() && start.elapsed() < Duration::from_secs(5) {
+        h.step();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(h.state().workspace_ready(), "workspace indexed");
+
     key(&h, eframe::egui::Key::P, true, false);
     frames(&mut h, 2);
-
     let results = h.state_mut().finder_results();
+    for name in ["main.py", "Main.java", "notes.md", "readme.txt"] {
+        assert!(
+            results.iter().any(|r| r == name),
+            "{name} is listed without typing: {results:?}"
+        );
+    }
     assert!(
-        results.is_empty(),
-        "Ctrl+P must show nothing until you type: {results:?}"
+        !results.iter().any(|r| r == "noise.rs"),
+        "only .py/.java/.md/.txt are listed: {results:?}"
     );
-    save_png(&mut h, "finder_empty");
+    save_png(&mut h, "finder_list");
 
-    h.state_mut().set_finder_query("noise");
+    h.state_mut().set_finder_query("notes");
     frames(&mut h, 2);
     let results = h.state_mut().finder_results();
+    assert!(results.iter().any(|r| r == "notes.md"));
     assert!(
-        results.iter().any(|r| r == "noise.rs"),
-        "typing finds the file: {results:?}"
+        !results.iter().any(|r| r == "main.py"),
+        "typing narrows the list: {results:?}"
     );
 }
 
@@ -1141,19 +1162,19 @@ fn ctrl_o_and_ctrl_p_do_not_mix_files_and_workspaces() {
         .tempdir()
         .unwrap();
     std::fs::create_dir_all(root.path().join("folder")).unwrap();
-    std::fs::write(root.path().join("main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(root.path().join("main.py"), "print(1)\n").unwrap();
     h.state_mut()
         .start_workspace_for_test(root.path().to_path_buf());
     settle(&mut h, 150);
 
-    // Ctrl+P searches files only.
+    // Ctrl+P shows and searches files only.
     key(&h, eframe::egui::Key::P, true, false);
     frames(&mut h, 2);
     h.state_mut().set_finder_query("main");
     frames(&mut h, 2);
     let results = h.state_mut().finder_results();
     assert!(
-        results.iter().any(|r| r == "main.rs"),
+        results.iter().any(|r| r == "main.py"),
         "file found: {results:?}"
     );
     assert!(
@@ -1163,15 +1184,15 @@ fn ctrl_o_and_ctrl_p_do_not_mix_files_and_workspaces() {
     key(&h, eframe::egui::Key::Escape, false, false);
     frames(&mut h, 2);
 
-    // Ctrl+O searches workspaces only.
+    // Ctrl+O is the global finder; with no global index it has nothing.
     key(&h, eframe::egui::Key::O, true, false);
     frames(&mut h, 2);
     h.state_mut().set_finder_query("main");
     frames(&mut h, 2);
     let results = h.state_mut().finder_results();
     assert!(
-        !results.iter().any(|r| r == "main.rs"),
-        "workspace mode must not list files: {results:?}"
+        !results.iter().any(|r| r == "main.py"),
+        "global mode does not list workspace files by itself: {results:?}"
     );
 }
 

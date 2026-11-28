@@ -231,6 +231,17 @@ fn is_search_file(name: &str) -> bool {
         .any(|wanted| extension.eq_ignore_ascii_case(wanted))
 }
 
+/// The four extensions Ctrl+P lists and Ctrl+O indexes.
+pub fn is_search_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            SEARCH_EXTENSIONS
+                .iter()
+                .any(|wanted| extension.eq_ignore_ascii_case(wanted))
+        })
+}
+
 /// True for fixed, removable and RAM disks. Network drives and empty CD
 /// drives are skipped: they can block for seconds or never answer.
 #[cfg(windows)]

@@ -10,7 +10,7 @@ use crate::workspace_worker::WorkspaceWorker;
 use eframe::egui::{self, Color32, Key, Modifiers, TextEdit};
 use glyph_core::buffer::Buffer;
 use glyph_core::fs;
-use glyph_core::global_index::GlobalIndex;
+use glyph_core::global_index::{is_search_path, GlobalIndex};
 use glyph_core::highlight::lang_for_path;
 #[cfg(test)]
 use glyph_core::highlight::{Span, Style};
@@ -25,6 +25,7 @@ const AUTOSAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 const RECENT_LIMIT: usize = 200;
 const SWITCHER_LIMIT: usize = 12;
 const FINDER_LIMIT: usize = 14;
+const FINDER_BROWSE_LIMIT: usize = 2000;
 const WORKSPACE_HISTORY: usize = 12;
 const WS_SEARCH_MAX_MATCHES: usize = 200;
 const WS_SEARCH_MAX_FILE: u64 = 2 * 1024 * 1024;
@@ -1151,14 +1152,39 @@ impl Glyph {
 
         match mode {
             FinderMode::Files => {
-                if !q.is_empty() {
-                    if let Some(index) = self.workspace.as_ref() {
-                        for found in index.search(&q, &self.recent, unix_now(), FINDER_LIMIT) {
+                if let Some(index) = self.workspace.as_ref() {
+                    if q.is_empty() {
+                        // No search needed: show the workspace's files,
+                        // alphabetically, restricted to the four types.
+                        for file in index.files() {
+                            if !is_search_path(&file.path) {
+                                continue;
+                            }
+                            rows.push(FinderRow::File {
+                                display: file.display.clone(),
+                                path: file.path.clone(),
+                                score: 0,
+                            });
+                            if rows.len() >= FINDER_BROWSE_LIMIT {
+                                break;
+                            }
+                        }
+                    } else {
+                        // Search wider than the visible limit, then keep the
+                        // allowed extensions so a py/java/md/txt hit is never
+                        // hidden behind 12 Rust/JS files.
+                        for found in index.search(&q, &self.recent, unix_now(), 500) {
+                            if !is_search_path(&found.path) {
+                                continue;
+                            }
                             rows.push(FinderRow::File {
                                 display: found.display,
                                 path: found.path,
                                 score: found.score,
                             });
+                            if rows.len() >= FINDER_LIMIT {
+                                break;
+                            }
                         }
                     }
                 }
@@ -1503,8 +1529,10 @@ impl Glyph {
                         FinderMode::Files => {
                             if searching {
                                 "No matches in this project"
+                            } else if indexing {
+                                "Building file list…"
                             } else if has_workspace {
-                                "Type a file name"
+                                "No .py, .java, .md, or .txt files here"
                             } else {
                                 "No workspace — press Ctrl+O to choose one"
                             }
