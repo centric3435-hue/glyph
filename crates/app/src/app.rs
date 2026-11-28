@@ -3235,6 +3235,14 @@ impl eframe::App for Glyph {
                     };
                     self.pending_auto_open = false;
                     self.workspace_root = Some(index.root().to_path_buf());
+                    let mut index = index;
+                    // The file that was opened while the scan ran must be in
+                    // the list too.
+                    if let Some(path) = self.buffer.path() {
+                        if path.starts_with(index.root()) {
+                            index.add_file(path);
+                        }
+                    }
                     // Every allowed workspace file is globally searchable.
                     for file in index.files() {
                         self.global_index.ensure_file(&file.path);

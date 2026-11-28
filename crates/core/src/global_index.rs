@@ -31,7 +31,10 @@ impl GlobalFile {
             .file_name()
             .map(|n| n.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
-        let path_lower = path.to_string_lossy().to_ascii_lowercase();
+        let path_lower = path
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase();
         Self {
             path,
             name_lower: name_lower.into_boxed_str(),
@@ -107,6 +110,7 @@ impl GlobalIndex {
                     path: parent.to_path_buf(),
                     lower: parent
                         .to_string_lossy()
+                        .replace('\\', "/")
                         .to_ascii_lowercase()
                         .into_boxed_str(),
                 });
@@ -134,6 +138,7 @@ impl GlobalIndex {
                         path: parent.to_path_buf(),
                         lower: parent
                             .to_string_lossy()
+                            .replace('\\', "/")
                             .to_ascii_lowercase()
                             .into_boxed_str(),
                     });
@@ -167,6 +172,7 @@ impl GlobalIndex {
             return Vec::new();
         }
         let cap = limit.saturating_mul(20).max(limit);
+        let q_path = q.replace('\\', "/");
         let mut ranked: Vec<(i64, usize)> = Vec::new();
         let mut seen: HashSet<usize> = HashSet::new();
 
@@ -203,7 +209,7 @@ impl GlobalIndex {
                 if seen.contains(&index) {
                     continue;
                 }
-                if file.path_lower.contains(&q) {
+                if file.path_lower.contains(&q_path) {
                     ranked.push((400, index));
                     if ranked.len() >= cap {
                         break;
@@ -232,6 +238,7 @@ impl GlobalIndex {
         }
         let mut ranked: Vec<(i64, usize)> = Vec::new();
         let cap = limit.saturating_mul(20).max(limit);
+        let q_path = q.replace('\\', "/");
         for (index, dir) in self.dirs.iter().enumerate() {
             let name = dir
                 .path
@@ -244,7 +251,7 @@ impl GlobalIndex {
                 800
             } else if name.contains(&q) {
                 600
-            } else if dir.lower.contains(&q) {
+            } else if dir.lower.contains(&q_path) {
                 400
             } else {
                 continue;
@@ -325,10 +332,11 @@ pub fn scan_roots(roots: &[PathBuf], max_files: usize, mut on_file: impl FnMut(P
         }
         let walker = WalkBuilder::new(root)
             .hidden(true)
-            // "Everything" means everything: do not let .gitignore hide it.
+            // "Everything" means everything: do not let ignore files hide it.
             .git_ignore(false)
             .git_global(false)
             .git_exclude(false)
+            .ignore(false)
             .parents(false)
             .follow_links(false)
             .filter_entry(|entry| {
@@ -441,6 +449,12 @@ mod tests {
             .path
             .to_string_lossy()
             .contains("learning_code"));
+
+        // Windows users may type either separator.
+        let hits = index.search_files("projects/learning_code", 10);
+        assert_eq!(hits.len(), 1);
+        let hits = index.search_files("projects\\learning_code", 10);
+        assert_eq!(hits.len(), 1);
     }
 
     #[test]
