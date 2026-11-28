@@ -1538,6 +1538,42 @@ fn ctrl_backspace_and_delete_remove_words() {
 }
 
 #[test]
+fn check_current_file_shows_syntax_problems_on_demand() {
+    let broken = "def greet(name:\n    return name\n";
+    let mut h = harness_with(broken, "problems");
+    assert!(
+        !h.state().problems_open(),
+        "nothing is shown until the check is asked for"
+    );
+
+    key(&h, eframe::egui::Key::E, true, true);
+    let start = Instant::now();
+    while h.state().problems_count() == 0 && start.elapsed() < Duration::from_secs(5) {
+        h.step();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(h.state().problems_open(), "problems overlay opened");
+    assert!(
+        h.state().problems_count() > 0,
+        "tree-sitter found the syntax error"
+    );
+    save_png(&mut h, "problems");
+
+    let line = h.state().problems_first_line().unwrap();
+    key(&h, eframe::egui::Key::Enter, false, false);
+    frames(&mut h, 2);
+    assert_eq!(
+        h.state().line_col().0,
+        line,
+        "Enter jumps to the first problem"
+    );
+
+    key(&h, eframe::egui::Key::Escape, false, false);
+    frames(&mut h, 2);
+    assert!(!h.state().problems_open());
+}
+
+#[test]
 fn autosave_writes_after_typing_pauses() {
     let sample = sample_py();
     let (mut h, _config) = harness_with_fresh_config(&sample, "autosave");

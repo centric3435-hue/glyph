@@ -1,5 +1,6 @@
 //! The app: one text surface + a whisper-thin status strip. Nothing else.
 
+use crate::check_worker::{CheckRequest, CheckWorker};
 use crate::editor::{self, EditorState, FindMarker};
 use crate::highlight_worker::HighlightHandle;
 use crate::index_worker::{IndexEvent, IndexWorker};
@@ -9,6 +10,7 @@ use crate::theme::{Theme, ThemeName};
 use crate::workspace_worker::WorkspaceWorker;
 use eframe::egui::{self, Color32, Key, Modifiers, TextEdit};
 use glyph_core::buffer::Buffer;
+use glyph_core::diagnostics::{Diagnostic, Severity};
 use glyph_core::fs;
 use glyph_core::global_index::{is_search_path, GlobalIndex};
 use glyph_core::highlight::lang_for_path;
@@ -17,6 +19,7 @@ use glyph_core::highlight::{Span, Style};
 use glyph_core::search::{self, Match, SearchOptions};
 use glyph_core::workspace::{FileMatch, RecentEntry, WorkspaceIndex};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -76,6 +79,10 @@ struct Settings {
     /// derived from your recent workspaces plus ~/dev, ~/projects, etc.
     #[serde(default)]
     project_roots: Vec<String>,
+    /// Optional external checker overrides, keyed by extension. Each is a
+    /// program plus arguments; `{file}` is replaced with the current path.
+    #[serde(default)]
+    check_commands: HashMap<String, Vec<String>>,
 }
 
 impl Default for Settings {
@@ -85,6 +92,7 @@ impl Default for Settings {
             font_size: DEFAULT_FONT_SIZE,
             file_pilot: None,
             project_roots: Vec::new(),
+            check_commands: HashMap::new(),
         }
     }
 }
@@ -108,6 +116,17 @@ struct FinderState {
     selected: usize,
     focus: bool,
     scroll_to_selected: bool,
+}
+
+/// On-demand problems for the current file. Never shown while typing.
+#[derive(Default)]
+struct ProblemsState {
+    open: bool,
+    checking: bool,
+    diagnostics: Vec<Diagnostic>,
+    selected: usize,
+    tool: Option<String>,
+    note: Option<String>,
 }
 
 /// All find/replace/goto/workspace-search overlays. At most one is open;
@@ -321,6 +340,11 @@ fn command_list() -> &'static [CommandDef] {
                     glyph.finder.open = false;
                     glyph.search.open_find();
                 },
+            },
+            CommandDef {
+                label: "Check current file",
+                shortcut: "Ctrl+Shift+E",
+                run: |glyph, _ctx| glyph.check_current_file(),
             },
             CommandDef {
                 label: "Replace",
@@ -874,6 +898,10 @@ pub struct Glyph {
     find_cache: Option<(String, Vec<Match>)>,
     /// A workspace was chosen and we still owe the user a file from it.
     pending_auto_open: bool,
+    check_worker: CheckWorker,
+    check_seq: u64,
+    check_commands: HashMap<String, Vec<String>>,
+    problems: ProblemsState,
     /// Test override for where settings/recent live (None → user config dir).
     settings_dir: Option<PathBuf>,
     error: Option<String>,
@@ -944,6 +972,10 @@ impl Glyph {
             palette_cache: None,
             find_cache: None,
             pending_auto_open: false,
+            check_worker: CheckWorker::new(),
+            check_seq: 0,
+            check_commands: settings.check_commands.clone(),
+            problems: ProblemsState::default(),
             settings_dir: settings_dir.clone(),
             error,
         };
@@ -1029,6 +1061,7 @@ impl Glyph {
         if self.buffer.path() == Some(path.as_path()) {
             return;
         }
+        self.close_problems();
         // Opening something inside the chosen workspace satisfies the
         // "find me a file there" promise; do not replace it later.
         if self
@@ -1082,6 +1115,7 @@ impl Glyph {
     /// Ctrl+P opens files in the workspace; Ctrl+O searches the whole PC;
     /// Ctrl+R lists recent workspaces.
     fn open_finder(&mut self, mode: FinderMode) {
+        self.close_problems();
         self.palette.open = false;
         self.save_as.open = false;
         self.search.close_all();
@@ -1719,6 +1753,7 @@ impl Glyph {
     }
 
     fn apply_workspace(&mut self, root: PathBuf, auto_open: bool) {
+        self.close_problems();
         let root = root.canonicalize().unwrap_or(root);
         let inside = self
             .buffer
@@ -1929,6 +1964,7 @@ impl Glyph {
     // ---- command palette ----------------------------------------------------
 
     fn open_palette(&mut self) {
+        self.close_problems();
         self.finder.open = false;
         self.search.close_all();
         self.palette.open = true;
@@ -2771,9 +2807,9 @@ impl Glyph {
     }
 
     fn open_save_as(&mut self) {
+        self.close_problems();
         self.finder.open = false;
         self.palette.open = false;
-        self.finder.open = false;
         self.search.close_all();
         let dir = self.browse_root();
         let name = self
@@ -2787,6 +2823,243 @@ impl Glyph {
             path: dir.join(name).to_string_lossy().into_owned(),
             focus: true,
         };
+    }
+
+    /// Ctrl+Shift+E: run the on-demand check for the current file. Never
+    /// automatic, never intrusive — just a transient list of problems.
+    fn check_current_file(&mut self) {
+        let Some(path) = self.buffer.path().map(Path::to_path_buf) else {
+            self.problems = ProblemsState {
+                open: true,
+                note: Some("Save the file first (Ctrl+Shift+S)".into()),
+                ..Default::default()
+            };
+            return;
+        };
+        self.flush_save();
+        let path = path.canonicalize().unwrap_or(path);
+        if self.is_draft(&path) {
+            self.problems = ProblemsState {
+                open: true,
+                note: Some("Save with a real name and extension first".into()),
+                ..Default::default()
+            };
+            return;
+        }
+        let extension = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let custom = self.check_commands.get(&extension).cloned();
+        self.check_seq += 1;
+        let seq = self.check_seq;
+        self.problems = ProblemsState {
+            open: true,
+            checking: true,
+            ..Default::default()
+        };
+        self.check_worker.check(CheckRequest {
+            path: path.clone(),
+            text: self.buffer.text(),
+            lang: lang_for_path(&path),
+            workspace_root: self.workspace_root.clone(),
+            custom,
+            seq,
+        });
+    }
+
+    fn close_problems(&mut self) {
+        if self.problems.open || self.problems.checking {
+            self.problems.open = false;
+            self.problems.checking = false;
+            self.check_seq += 1;
+        }
+    }
+
+    fn jump_to_problem(&mut self) {
+        let Some(diagnostic) = self.problems.diagnostics.get(self.problems.selected) else {
+            return;
+        };
+        let line = diagnostic
+            .line
+            .min(self.buffer.line_count().saturating_sub(1));
+        let index = self.buffer.char_of(line, diagnostic.column);
+        self.editor.goto_char(index);
+    }
+
+    fn update_problems(&mut self, ui: &mut egui::Ui) {
+        if !self.problems.open {
+            return;
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.close_problems();
+            return;
+        }
+        let count = self.problems.diagnostics.len();
+        if count == 0 {
+            return;
+        }
+        self.problems.selected = self.problems.selected.min(count - 1);
+        let mut jump = false;
+
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+            self.problems.selected = (self.problems.selected + 1) % count;
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+            self.problems.selected = (self.problems.selected + count - 1) % count;
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F8)) {
+            self.problems.selected = (self.problems.selected + 1) % count;
+            jump = true;
+        }
+        if ui.input_mut(|i| {
+            i.consume_key(
+                Modifiers {
+                    shift: true,
+                    ..Modifiers::NONE
+                },
+                Key::F8,
+            )
+        }) {
+            self.problems.selected = (self.problems.selected + count - 1) % count;
+            jump = true;
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+            self.jump_to_problem();
+            // Jumping is the point: get out of the way so the user can type.
+            self.problems.open = false;
+            return;
+        }
+        if jump {
+            self.jump_to_problem();
+        }
+    }
+
+    #[allow(deprecated)]
+    fn show_problems(&mut self, ctx: &egui::Context) {
+        if !self.problems.open {
+            return;
+        }
+        let theme = self.theme.clone();
+        let accent_soft = row_accent(&theme);
+        let row_h = (theme.font_size * 1.4).max(26.0);
+        let file = self
+            .buffer
+            .path()
+            .and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "untitled".to_string());
+        let problems = &self.problems;
+        let count = problems.diagnostics.len();
+        let selected = problems.selected.min(count.saturating_sub(1));
+        let label = match &problems.tool {
+            Some(tool) => format!("{file} · {tool}"),
+            None if !problems.diagnostics.is_empty() => format!("{file} · syntax"),
+            None => file,
+        };
+        let mut clicked = None;
+        let mut hint_note = problems.note.clone();
+        if problems.checking {
+            hint_note = None;
+        }
+
+        let frame = theme.modal_frame();
+        top_right_modal("glyph-problems", 1.0)
+            .backdrop_color(faded_backdrop(&theme, 90.0, 1.0))
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_width(560.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Problems").small().color(theme.muted));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(label)
+                                .font(egui::FontId::monospace(11.0))
+                                .color(theme.muted),
+                        );
+                    });
+                });
+                ui.add_space(6.0);
+
+                if problems.checking {
+                    ui.label(
+                        egui::RichText::new("Checking…")
+                            .font(egui::FontId::monospace(13.0))
+                            .color(theme.muted),
+                    );
+                } else if problems.diagnostics.is_empty() {
+                    ui.label(
+                        egui::RichText::new("No problems found")
+                            .font(egui::FontId::monospace(13.0))
+                            .color(theme.muted),
+                    );
+                } else {
+                    egui::ScrollArea::vertical()
+                        .max_height(8.0 * row_h)
+                        .show_rows(ui, row_h, count, |ui, range| {
+                            for index in range {
+                                let diagnostic = &problems.diagnostics[index];
+                                let dot = if diagnostic.severity == Severity::Error {
+                                    theme.syntax.keyword
+                                } else {
+                                    theme.syntax.number
+                                };
+                                let mut job = egui::text::LayoutJob::default();
+                                job.append(
+                                    "●  ",
+                                    0.0,
+                                    egui::text::TextFormat::simple(
+                                        egui::FontId::monospace(11.0),
+                                        dot,
+                                    ),
+                                );
+                                job.append(
+                                    &diagnostic.message,
+                                    0.0,
+                                    egui::text::TextFormat::simple(theme.font_id(), theme.fg),
+                                );
+                                let tag =
+                                    format!("{}:{}", diagnostic.line + 1, diagnostic.column + 1);
+                                let response = finder_result_row(
+                                    ui,
+                                    job,
+                                    Some(&tag),
+                                    index == selected,
+                                    row_h,
+                                    &theme,
+                                    accent_soft,
+                                );
+                                if response.clicked() {
+                                    clicked = Some(index);
+                                }
+                            }
+                        });
+                }
+
+                if let Some(note) = &hint_note {
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(note)
+                            .font(egui::FontId::monospace(11.0))
+                            .color(theme.muted),
+                    );
+                }
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    key_hint(ui, &theme, "↵", "jump");
+                    key_hint(ui, &theme, "F8", "next");
+                    key_hint(ui, &theme, "esc", "close");
+                });
+            });
+
+        if let Some(index) = clicked {
+            self.problems.selected = index;
+            self.jump_to_problem();
+            self.problems.open = false;
+        }
     }
 
     fn save_to(&mut self, path: PathBuf) {
@@ -2995,6 +3268,21 @@ impl Glyph {
         self.finder.open
     }
 
+    pub(crate) fn problems_open(&self) -> bool {
+        self.problems.open
+    }
+
+    pub(crate) fn problems_count(&self) -> usize {
+        self.problems.diagnostics.len()
+    }
+
+    pub(crate) fn problems_first_line(&self) -> Option<usize> {
+        self.problems
+            .diagnostics
+            .first()
+            .map(|diagnostic| diagnostic.line)
+    }
+
     pub(crate) fn finder_results(&mut self) -> Vec<String> {
         self.finder_rows().iter().map(FinderRow::display).collect()
     }
@@ -3172,6 +3460,9 @@ impl eframe::App for Glyph {
         }
         // Ctrl+O is the workspace picker; Ctrl+P searches the project's files.
         // Ctrl+Shift+O stays as an alias for the picker.
+        if ui.input_mut(|i| i.consume_key(shift_ctrl, Key::E)) {
+            self.check_current_file();
+        }
         if ui.input_mut(|i| i.consume_key(shift_ctrl, Key::O)) {
             self.open_finder(FinderMode::Global);
         } else if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::O)) {
@@ -3290,13 +3581,28 @@ impl eframe::App for Glyph {
             }
         }
 
+        while let Some(outcome) = self.check_worker.poll() {
+            if outcome.seq != self.check_seq {
+                continue;
+            }
+            self.problems.checking = false;
+            self.problems.diagnostics = outcome.diagnostics;
+            self.problems.tool = outcome.tool;
+            self.problems.note = outcome.note;
+            self.problems.selected = 0;
+        }
+
         self.update_finder(ui);
+        self.update_problems(ui);
         self.update_save_as(ui);
 
         // Borderless window: a whisper-thin strip at the top drags it.
         self.drag_strip(ui);
-        let overlay_open =
-            self.finder.open || self.palette.open || self.save_as.open || self.search.any_open();
+        let overlay_open = self.finder.open
+            || self.palette.open
+            || self.save_as.open
+            || self.problems.open
+            || self.search.any_open();
         let find_markers = self.find_markers();
 
         let interaction = egui::CentralPanel::default()
@@ -3320,6 +3626,10 @@ impl eframe::App for Glyph {
             self.save_seq += 1;
             self.highlight.invalidate();
             self.find_cache = None; // the text changed; matches move
+                                    // A check result for the old text is meaningless now.
+            if self.problems.open || self.problems.checking {
+                self.close_problems();
+            }
         }
 
         // Leaving the window saves immediately — alt-tab right after typing
@@ -3378,6 +3688,7 @@ impl eframe::App for Glyph {
         self.show_search_overlays(ui.ctx());
         self.show_palette(ui.ctx());
         self.show_finder(ui.ctx());
+        self.show_problems(ui.ctx());
         self.show_save_as(ui.ctx());
 
         // Alt+F4 / taskbar close: never lose the last keystrokes.
@@ -3468,6 +3779,7 @@ fn save_settings(app: &Glyph) {
         font_size: app.theme.font_size,
         file_pilot: app.file_pilot.clone(),
         project_roots: app.project_roots_setting.clone(),
+        check_commands: app.check_commands.clone(),
     };
     if std::fs::create_dir_all(&root).is_err() {
         return;

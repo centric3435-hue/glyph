@@ -1634,6 +1634,7 @@ dependencies = [
  "ignore",
  "ropey",
  "serde",
+ "serde_json",
  "tempfile",
  "tree-sitter",
  "tree-sitter-css",

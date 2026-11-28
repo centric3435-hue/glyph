@@ -2,6 +2,7 @@
 
 pub mod buffer;
 pub mod cursor;
+pub mod diagnostics;
 pub mod fs;
 pub mod global_index;
 pub mod projects;

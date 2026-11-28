@@ -16,6 +16,8 @@ NEEDLES = {
     "recent projects": "Filter recent projects",
     "index status": "Indexing drives",
     "workspace tag": "workspace",
+    "problems command": "Check current file",
+    "problems clean": "No problems found",
 }
 
 CANDIDATES = [

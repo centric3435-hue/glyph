@@ -7,6 +7,7 @@ edition.workspace = true
 ignore = "0.4.34"
 ropey = "1.6.1"
 serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 tree-sitter = "0.27.2"
 tree-sitter-css = "0.25.0"
 tree-sitter-highlight = "0.27.2"

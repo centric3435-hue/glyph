@@ -70,7 +70,7 @@ pub fn lang_for_path(path: &Path) -> Option<Lang> {
     }
 }
 
-fn language_of(lang: Lang) -> tree_sitter::Language {
+pub(crate) fn language_of(lang: Lang) -> tree_sitter::Language {
     match lang {
         Lang::Rust => tree_sitter_rust::LANGUAGE.into(),
         Lang::Python => tree_sitter_python::LANGUAGE.into(),

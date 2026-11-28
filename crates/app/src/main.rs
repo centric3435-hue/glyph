@@ -4,6 +4,7 @@
 mod app;
 #[cfg(test)]
 mod autotest;
+mod check_worker;
 mod editor;
 mod highlight_worker;
 mod index_worker;
