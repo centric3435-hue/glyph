@@ -1021,6 +1021,8 @@ fn browser_overlay_opens_files_without_native_dialog() {
         h.event(eframe::egui::Event::Text(c.to_string()));
         h.step();
     }
+    frames(&mut h, 2);
+    save_png(&mut h, "browser_filter_local");
     key(&h, eframe::egui::Key::Enter, false, false);
     frames(&mut h, 3);
     assert_eq!(
@@ -1213,6 +1215,45 @@ fn browser_typed_path_navigates_in_file_mode() {
         root.path().join("target.py").canonicalize().unwrap(),
         "opened the file from the navigated listing"
     );
+}
+
+#[test]
+fn browser_finds_workspace_files_below_a_section() {
+    let sample = sample_py();
+    let (mut h, _config) = harness_with_fresh_config(&sample, "browser_ws_hits");
+
+    let root = tempfile::Builder::new()
+        .prefix("glyphwshits")
+        .tempdir()
+        .unwrap();
+    let deep = root.path().join("deep/nested");
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(deep.join("unique_marker.rs"), "fn marker() {}\n").unwrap();
+
+    h.state_mut()
+        .start_workspace_for_test(root.path().to_path_buf());
+    let start = Instant::now();
+    while !h.state().workspace_ready() && start.elapsed() < Duration::from_secs(5) {
+        h.step();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(h.state().workspace_ready(), "workspace indexed");
+
+    // Browse the workspace root; the file is nested, so only the
+    // workspace search can surface it.
+    key(&h, eframe::egui::Key::O, true, false);
+    frames(&mut h, 2);
+    h.state_mut().set_browser_filter("unique_marker");
+    frames(&mut h, 2);
+
+    let names = h.state_mut().browser_visible_names();
+    assert!(
+        names
+            .iter()
+            .any(|n| n.ends_with("unique_marker.rs") && n.contains('/')),
+        "workspace hit listed with its relative path: {names:?}"
+    );
+    save_png(&mut h, "browser_workspace_matches");
 }
 
 // ---- Autosave: no manual saving, nothing lost --------------------------------

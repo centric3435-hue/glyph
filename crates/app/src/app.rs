@@ -180,20 +180,18 @@ struct WsMatch {
     snippet: String,
 }
 
-/// The one Open overlay: folders and files in a single keyboard-driven
-/// list. Replaces the native dialogs — and replaces having two menus.
+/// The one Open overlay: folders, files, places and workspace matches in a
+/// single calm surface.
 #[derive(Default)]
 struct BrowserState {
     open: bool,
     dir: PathBuf,
-    /// Raw listing: pinned rows (`..`, home, drives), then folders, then
-    /// files. Read only when the directory changes, never per frame.
+    /// Raw listing for the current directory (folders then files, sorted).
+    /// Read only when the directory changes.
     entries: Vec<BrowseEntry>,
-    /// Filtered indices into `entries`, cached per (dir, filter).
-    view: Vec<usize>,
-    view_key: Option<(PathBuf, String)>,
-    /// A typed path that exists, offered as the first row.
-    go_target: Option<PathBuf>,
+    /// The rows actually drawn, cached per (dir, filter).
+    rows: Vec<BrowserRow>,
+    rows_key: Option<(PathBuf, String)>,
     selected: usize,
     filter: String,
     focus: bool,
@@ -207,12 +205,39 @@ struct BrowseEntry {
     is_dir: bool,
 }
 
-/// What activating a browser row does.
+/// One line in the Open overlay.
 #[derive(Clone, Debug)]
-enum BrowseRow {
-    GoTo(PathBuf),
-    Dir(PathBuf),
-    File(PathBuf),
+enum BrowserRow {
+    /// A validated path typed into the field.
+    GoTo {
+        path: PathBuf,
+    },
+    /// The folder above the current one, named so it reads as a destination.
+    Parent {
+        name: String,
+        path: PathBuf,
+    },
+    Dir {
+        name: String,
+        path: PathBuf,
+    },
+    File {
+        name: String,
+        path: PathBuf,
+    },
+    /// A fuzzy match from the workspace index, shown below a divider.
+    WorkspaceFile {
+        display: String,
+        path: PathBuf,
+    },
+    /// A dim section label; not selectable.
+    Section(&'static str),
+}
+
+impl BrowserRow {
+    fn is_selectable(&self) -> bool {
+        !matches!(self, BrowserRow::Section(_))
+    }
 }
 
 /// Path-input overlay for "Save as…" (relocating a draft or a saved file).
@@ -563,43 +588,220 @@ fn palette_row(
     response
 }
 
-/// A fixed-height browser row: selection pill, faint hover wash, one
-/// truncated line. Fixed height lets the list virtualise with `show_rows`.
-fn browser_row(
+/// Soft accent wash used by rows and chips.
+fn accent_wash(theme: &Theme, alpha: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(theme.accent.r(), theme.accent.g(), theme.accent.b(), alpha)
+}
+
+/// A file-type tag such as `RS` or `MD`, drawn at the right of a row.
+fn ext_tag(path: &Path) -> Option<String> {
+    let ext = path.extension()?.to_str()?.to_ascii_uppercase();
+    (1..=4).contains(&ext.len()).then_some(ext)
+}
+
+/// Append `text` to a job, tinting the characters that matched `query`.
+/// Filtering then explains itself instead of just reordering rows.
+fn append_highlighted(job: &mut egui::text::LayoutJob, text: &str, query: &str, theme: &Theme) {
+    let q: Vec<char> = query.trim().to_lowercase().chars().collect();
+    if q.is_empty() {
+        job.append(
+            text,
+            0.0,
+            egui::text::TextFormat::simple(theme.font_id(), theme.fg),
+        );
+        return;
+    }
+    let mut qi = 0usize;
+    let mut run = String::new();
+    let mut run_color = theme.fg;
+    for ch in text.chars() {
+        let matched = qi < q.len() && ch.to_lowercase().eq(std::iter::once(q[qi]));
+        if matched {
+            qi += 1;
+        }
+        let color = if matched { theme.accent } else { theme.fg };
+        if color != run_color && !run.is_empty() {
+            job.append(
+                &run,
+                0.0,
+                egui::text::TextFormat::simple(theme.font_id(), run_color),
+            );
+            run.clear();
+        }
+        run_color = color;
+        run.push(ch);
+    }
+    if !run.is_empty() {
+        job.append(
+            &run,
+            0.0,
+            egui::text::TextFormat::simple(theme.font_id(), run_color),
+        );
+    }
+}
+
+/// One fixed-height list row. The pill sits under the text, with a thin
+/// accent bar on the left when selected so it reads as a file dialog rather
+/// than a text block.
+fn browser_list_row(
     ui: &mut egui::Ui,
     job: egui::text::LayoutJob,
+    tag: Option<&str>,
     selected: bool,
+    row_h: f32,
+    theme: &Theme,
     accent_soft: Color32,
 ) -> egui::Response {
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), row_h),
+        egui::Sense::click(),
+    );
     let painter = ui.painter();
     if selected {
-        painter.rect_filled(rect.shrink2(egui::vec2(0.0, 2.0)), 6.0, accent_soft);
+        painter.rect_filled(rect.shrink2(egui::vec2(0.0, 2.0)), 7.0, accent_soft);
+        painter.rect_filled(
+            egui::Rect::from_min_size(
+                rect.min + egui::vec2(0.0, 5.0),
+                egui::vec2(2.0, row_h - 10.0),
+            ),
+            1.0,
+            theme.accent,
+        );
     } else if response.hovered() {
         painter.rect_filled(
             rect.shrink2(egui::vec2(0.0, 2.0)),
-            6.0,
-            Color32::from_rgba_unmultiplied(accent_soft.r(), accent_soft.g(), accent_soft.b(), 18),
+            7.0,
+            accent_wash(theme, 16),
         );
     }
+
+    let tag_w = if let Some(tag) = tag {
+        let galley =
+            painter.layout_no_wrap(tag.to_string(), egui::FontId::monospace(10.0), theme.muted);
+        let width = galley.size().x + 12.0;
+        painter.galley(
+            egui::Pos2::new(
+                rect.max.x - 12.0 - galley.size().x,
+                rect.center().y - galley.size().y / 2.0,
+            ),
+            galley,
+            theme.muted,
+        );
+        width
+    } else {
+        0.0
+    };
+
     ui.scope_builder(
         egui::UiBuilder::new()
-            .max_rect(rect.shrink2(egui::vec2(8.0, 0.0)))
+            .max_rect(egui::Rect::from_min_max(
+                rect.min + egui::vec2(12.0, 0.0),
+                egui::Pos2::new(rect.max.x - tag_w, rect.max.y),
+            ))
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
         |ui| {
             ui.add(egui::Label::new(job).truncate());
         },
     );
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     response
+}
+
+/// A section divider ("workspace").
+fn browser_section_row(ui: &mut egui::Ui, label: &str, row_h: f32, theme: &Theme) {
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), row_h),
+        egui::Sense::hover(),
+    );
+    let painter = ui.painter();
+    painter.hline(
+        rect.x_range(),
+        rect.top() + 3.0,
+        egui::Stroke::new(1.0, theme.hairline),
+    );
+    painter.text(
+        egui::Pos2::new(rect.left() + 12.0, rect.bottom() - 9.0),
+        egui::Align2::LEFT_BOTTOM,
+        label,
+        egui::FontId::monospace(10.0),
+        theme.muted,
+    );
+}
+
+/// A small rounded chip — places, the workspace action, key hints.
+fn browser_chip(ui: &mut egui::Ui, theme: &Theme, label: &str, active: bool) -> egui::Response {
+    let stroke = if active {
+        egui::Stroke::new(1.0, theme.accent)
+    } else {
+        egui::Stroke::new(1.0, theme.hairline)
+    };
+    let fill = if active {
+        accent_wash(theme, 36)
+    } else {
+        Color32::from_rgba_unmultiplied(
+            theme.hairline.r(),
+            theme.hairline.g(),
+            theme.hairline.b(),
+            140,
+        )
+    };
+    let response = egui::Frame::NONE
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(6)
+        .inner_margin(egui::Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(label)
+                        .font(egui::FontId::monospace(11.0))
+                        .color(if active { theme.fg } else { theme.muted }),
+                )
+                .sense(egui::Sense::click()),
+            )
+        })
+        .inner;
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
+/// A keycap + label for the footer, e.g. `[↵] open`.
+fn key_hint(ui: &mut egui::Ui, theme: &Theme, key: &str, label: &str) {
+    egui::Frame::NONE
+        .fill(Color32::from_rgba_unmultiplied(
+            theme.hairline.r(),
+            theme.hairline.g(),
+            theme.hairline.b(),
+            150,
+        ))
+        .stroke(egui::Stroke::new(1.0, theme.hairline))
+        .corner_radius(4)
+        .inner_margin(egui::Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(key)
+                    .font(egui::FontId::monospace(10.0))
+                    .color(theme.fg),
+            );
+        });
+    ui.label(
+        egui::RichText::new(label)
+            .font(egui::FontId::monospace(11.0))
+            .color(theme.muted),
+    );
+    ui.add_space(10.0);
 }
 
 /// One-line clickable breadcrumb. Drops leading crumbs when the path is too
 /// long for the row, so it never wraps; every segment is a jump target.
 fn breadcrumb(ui: &mut egui::Ui, theme: &Theme, dir: &Path, max_width: f32) -> Option<PathBuf> {
-    let small = egui::FontId::monospace(12.0);
-    let char_w = ui.fonts_mut(|f| f.glyph_width(&small, 'M'));
-    let sep = "  ›  ";
+    let crumb_font = egui::FontId::monospace(13.0);
+    let char_w = ui.fonts_mut(|f| f.glyph_width(&crumb_font, 'M'));
+    let sep = "  /  ";
 
     let mut chain: Vec<(String, PathBuf)> = Vec::new();
     let mut ancestors: Vec<PathBuf> = dir.ancestors().map(Path::to_path_buf).collect();
@@ -633,7 +835,7 @@ fn breadcrumb(ui: &mut egui::Ui, theme: &Theme, dir: &Path, max_width: f32) -> O
     if start > 0 {
         ui.label(
             egui::RichText::new(format!("…{sep}"))
-                .font(small.clone())
+                .font(crumb_font.clone())
                 .color(theme.muted),
         );
     }
@@ -641,8 +843,8 @@ fn breadcrumb(ui: &mut egui::Ui, theme: &Theme, dir: &Path, max_width: f32) -> O
         if index > start {
             ui.label(
                 egui::RichText::new(sep)
-                    .font(small.clone())
-                    .color(theme.muted),
+                    .font(crumb_font.clone())
+                    .color(theme.hairline),
             );
         }
         let last = index + 1 == chain.len();
@@ -650,13 +852,19 @@ fn breadcrumb(ui: &mut egui::Ui, theme: &Theme, dir: &Path, max_width: f32) -> O
         let response = ui.add(
             egui::Label::new(
                 egui::RichText::new(label.as_str())
-                    .font(small.clone())
+                    .font(crumb_font.clone())
                     .color(color),
             )
             .sense(egui::Sense::click()),
         );
         if response.hovered() && !last {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            let underline = egui::Rect::from_min_max(
+                response.rect.min + egui::vec2(0.0, response.rect.height()),
+                response.rect.max + egui::vec2(0.0, 1.0),
+            );
+            ui.painter()
+                .rect_filled(underline, 0.0, accent_wash(theme, 160));
         }
         if response.clicked() && !last {
             clicked = Some(path.clone());
@@ -895,7 +1103,8 @@ impl Glyph {
             .unwrap_or_else(|| PathBuf::from("."))
     }
 
-    /// The single Open overlay — files and folders in one box.
+    /// The single Open overlay — files, folders, places and a workspace-wide
+    /// search as you type.
     fn open_browser(&mut self) {
         let dir = self.browse_root();
         self.switcher.open = false;
@@ -909,47 +1118,16 @@ impl Glyph {
             ..Default::default()
         };
         self.reload_dir();
-        self.rebuild_view();
+        self.rebuild_rows();
+        self.select_first_entry();
     }
 
-    /// Read the current directory: `..`, home/drives pinned first, then
-    /// folders and files alphabetically. Runs on navigation only.
+    /// Read the current directory: folders then files, alphabetical.
     fn reload_dir(&mut self) {
         let dir = self.browser.dir.clone();
-        let mut entries: Vec<BrowseEntry> = Vec::new();
-
-        if let Some(home) = dirs::home_dir() {
-            if home != dir {
-                entries.push(BrowseEntry {
-                    name: "~  home".into(),
-                    path: home,
-                    is_dir: true,
-                });
-            }
-        }
-
-        let at_root = dir.parent().is_none_or(|p| p == dir);
-        if at_root {
-            for letter in b'C'..=b'Z' {
-                let drive = PathBuf::from(format!("{}:\\", letter as char));
-                if drive.is_dir() {
-                    entries.push(BrowseEntry {
-                        name: format!("{}:", letter as char),
-                        path: drive,
-                        is_dir: true,
-                    });
-                }
-            }
-        } else if let Some(parent) = dir.parent().map(Path::to_path_buf) {
-            entries.push(BrowseEntry {
-                name: "..".into(),
-                path: parent,
-                is_dir: true,
-            });
-        }
-
         let mut dirs: Vec<BrowseEntry> = Vec::new();
         let mut files: Vec<BrowseEntry> = Vec::new();
+
         if let Ok(read) = std::fs::read_dir(&dir) {
             for entry in read.flatten() {
                 let path = entry.path();
@@ -969,13 +1147,11 @@ impl Glyph {
             |a: &BrowseEntry, b: &BrowseEntry| a.name.to_lowercase().cmp(&b.name.to_lowercase());
         dirs.sort_by(by_name);
         files.sort_by(by_name);
-        entries.append(&mut dirs);
-        entries.append(&mut files);
 
+        let mut entries = dirs;
+        entries.append(&mut files);
         self.browser.entries = entries;
-        self.browser.view_key = None;
-        self.browser.go_target = None;
-        self.browser.selected = 0;
+        self.browser.rows_key = None;
     }
 
     /// An existing directory spelled out in the filter (`C:\…`, `~\…`, `~`).
@@ -1000,90 +1176,157 @@ impl Glyph {
         target.is_dir().then_some(target)
     }
 
-    /// Recompute the filtered view and the typed-path row. Cached: a frame
-    /// with an unchanged directory and filter does no filesystem work.
-    fn rebuild_view(&mut self) {
+    /// Build the visible rows: typed path, parent, this folder's matches, and
+    /// workspace matches below a divider. Cached per (dir, filter).
+    fn rebuild_rows(&mut self) {
         let key = (self.browser.dir.clone(), self.browser.filter.clone());
-        if self.browser.view_key.as_ref() == Some(&key) {
+        if self.browser.rows_key.as_ref() == Some(&key) {
             return;
         }
         let raw = self.browser.filter.trim().to_string();
         let filtering = !raw.is_empty();
+        let dir = self.browser.dir.clone();
 
-        let mut view: Vec<usize> = Vec::new();
-        let mut parent = None;
-        for (index, entry) in self.browser.entries.iter().enumerate() {
-            if entry.name == ".." {
-                parent = Some(index);
-                continue;
+        let parent = dir.parent().filter(|p| *p != dir).map(|p| {
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| clean_path_display(p));
+            BrowserRow::Parent {
+                name,
+                path: p.to_path_buf(),
             }
-            if !filtering {
+        });
+
+        // This folder's entries.
+        let mut local: Vec<(i64, String, BrowserRow)> = Vec::new();
+        for entry in &self.browser.entries {
+            let row = if entry.is_dir {
+                BrowserRow::Dir {
+                    name: entry.name.clone(),
+                    path: entry.path.clone(),
+                }
+            } else {
+                BrowserRow::File {
+                    name: entry.name.clone(),
+                    path: entry.path.clone(),
+                }
+            };
+            if filtering {
+                if let Some(score) = glyph_core::workspace::fuzzy_score(&entry.name, &raw) {
+                    local.push((score, entry.name.to_lowercase(), row));
+                }
+            } else {
                 // Dot entries stay out of the way until you look for them.
                 if entry.name.starts_with('.') {
                     continue;
                 }
-                view.push(index);
-            } else if glyph_core::workspace::fuzzy_score(&entry.name, &raw).is_some() {
-                view.push(index);
+                local.push((0, entry.name.to_lowercase(), row));
             }
         }
-
         if filtering {
-            let score = |index: usize| {
-                glyph_core::workspace::fuzzy_score(&self.browser.entries[index].name, &raw)
-                    .unwrap_or(i64::MIN)
-            };
-            view.sort_by(|&a, &b| {
-                score(b).cmp(&score(a)).then_with(|| {
-                    self.browser.entries[a]
-                        .name
-                        .cmp(&self.browser.entries[b].name)
-                })
-            });
-            // When filtering, the way out sits at the end so Enter picks
-            // the actual match.
-            if let Some(index) = parent {
-                view.push(index);
+            local.sort_by(|(sa, na, _), (sb, nb, _)| sb.cmp(sa).then_with(|| na.cmp(nb)));
+        }
+
+        let mut rows: Vec<BrowserRow> = Vec::new();
+        if let Some(path) = self.browser_path_target() {
+            rows.push(BrowserRow::GoTo { path });
+        }
+        if !filtering {
+            if let Some(parent) = parent.clone() {
+                rows.push(parent);
             }
-        } else if let Some(index) = parent {
-            view.insert(0, index);
+        }
+        rows.extend(local.into_iter().map(|(_, _, row)| row));
+
+        // Workspace-wide matches, below a divider. Never a dump: only after
+        // typing, capped, and skipping files already listed here.
+        if filtering {
+            let mut hits: Vec<BrowserRow> = Vec::new();
+            if let Some(index) = self.workspace.as_ref() {
+                for found in index.search(&raw, &self.recent, unix_now(), 12) {
+                    if found.path.parent() == Some(dir.as_path()) {
+                        continue;
+                    }
+                    if hits.iter().any(|row| match row {
+                        BrowserRow::WorkspaceFile { path, .. } => *path == found.path,
+                        _ => false,
+                    }) {
+                        continue;
+                    }
+                    hits.push(BrowserRow::WorkspaceFile {
+                        display: found.display,
+                        path: found.path,
+                    });
+                    if hits.len() == 8 {
+                        break;
+                    }
+                }
+            }
+            if !hits.is_empty() {
+                rows.push(BrowserRow::Section("workspace"));
+                rows.extend(hits);
+            }
+            if let Some(parent) = parent {
+                rows.push(parent);
+            }
         }
 
-        self.browser.view = view;
-        self.browser.go_target = self.browser_path_target();
-        self.browser.view_key = Some(key);
+        self.browser.rows = rows;
+        self.browser.rows_key = Some(key);
     }
 
-    fn browser_row_count(&self) -> usize {
-        self.browser.view.len() + usize::from(self.browser.go_target.is_some())
+    fn browser_rows_len(&self) -> usize {
+        self.browser.rows.len()
     }
 
-    fn browser_entry_at(&self, row: usize) -> Option<&BrowseEntry> {
-        let offset = usize::from(self.browser.go_target.is_some());
-        let entry = self.browser.view.get(row.checked_sub(offset)?)?;
-        self.browser.entries.get(*entry)
+    fn select_first_entry(&mut self) {
+        self.browser.selected = self
+            .browser
+            .rows
+            .iter()
+            .position(|row| {
+                matches!(
+                    row,
+                    BrowserRow::Dir { .. }
+                        | BrowserRow::File { .. }
+                        | BrowserRow::WorkspaceFile { .. }
+                        | BrowserRow::GoTo { .. }
+                )
+            })
+            .unwrap_or(0);
     }
 
-    fn browser_row(&self, row: usize) -> Option<BrowseRow> {
-        if self.browser.go_target.is_some() && row == 0 {
-            return self.browser.go_target.clone().map(BrowseRow::GoTo);
+    /// Move the highlight, skipping non-selectable section rows.
+    fn browser_move_selection(&mut self, delta: isize) {
+        let len = self.browser_rows_len();
+        if len == 0 {
+            return;
         }
-        let entry = self.browser_entry_at(row)?;
-        Some(if entry.is_dir {
-            BrowseRow::Dir(entry.path.clone())
-        } else {
-            BrowseRow::File(entry.path.clone())
-        })
+        let mut index = self.browser.selected as isize;
+        for _ in 0..len {
+            index = (index + delta).rem_euclid(len as isize);
+            if self
+                .browser
+                .rows
+                .get(index as usize)
+                .is_some_and(BrowserRow::is_selectable)
+            {
+                self.browser.selected = index as usize;
+                self.browser.scroll_to_selected = true;
+                return;
+            }
+        }
+        // Only sections in the list: nothing to select.
     }
 
     fn browser_enter_dir(&mut self, dir: PathBuf) {
         if dir == self.browser.dir {
-            // Typing the folder you're already in is a no-op navigation;
-            // clear the filter so the list is usable again.
             if !self.browser.filter.is_empty() {
                 self.browser.filter.clear();
-                self.browser.selected = 0;
-                self.rebuild_view();
+                self.browser.rows_key = None;
+                self.rebuild_rows();
+                self.select_first_entry();
             }
             return;
         }
@@ -1091,7 +1334,8 @@ impl Glyph {
         self.browser.filter.clear();
         self.browser.focus = true;
         self.reload_dir();
-        self.rebuild_view();
+        self.rebuild_rows();
+        self.select_first_entry();
     }
 
     /// One level up, landing the selection on the folder we came from.
@@ -1111,16 +1355,33 @@ impl Glyph {
         self.browser.filter.clear();
         self.browser.focus = true;
         self.reload_dir();
-        self.rebuild_view();
+        self.rebuild_rows();
         if let Some(name) = came_from {
-            if let Some(entry) = self.browser.entries.iter().position(|e| e.name == name) {
-                if let Some(row) = self.browser.view.iter().position(|&i| i == entry) {
-                    self.browser.selected = row + usize::from(self.browser.go_target.is_some());
-                }
+            if let Some(row) = self
+                .browser
+                .rows
+                .iter()
+                .position(|row| matches!(row, BrowserRow::Dir { name: n, .. } if *n == name))
+            {
+                self.browser.selected = row;
             }
         }
         self.browser.scroll_to_selected = true;
         true
+    }
+
+    /// What activating a row does: folders navigate, files open.
+    fn browser_activate(&mut self, row: usize) {
+        match self.browser.rows.get(row).cloned() {
+            Some(BrowserRow::GoTo { path })
+            | Some(BrowserRow::Parent { path, .. })
+            | Some(BrowserRow::Dir { path, .. }) => self.browser_enter_dir(path),
+            Some(BrowserRow::File { path, .. }) | Some(BrowserRow::WorkspaceFile { path, .. }) => {
+                self.browser.open = false;
+                self.open_file(path);
+            }
+            Some(BrowserRow::Section(_)) | None => {}
+        }
     }
 
     /// Browser key handling. Navigation is deliberately independent of the
@@ -1130,8 +1391,8 @@ impl Glyph {
         if !self.browser.open {
             return;
         }
-        self.rebuild_view();
-        let count = self.browser_row_count();
+        self.rebuild_rows();
+        let count = self.browser_rows_len();
         self.browser.selected = if count == 0 {
             0
         } else {
@@ -1143,15 +1404,11 @@ impl Glyph {
             return;
         }
 
-        let down = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown));
-        let up = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp));
-        if down && count > 0 {
-            self.browser.selected = (self.browser.selected + 1) % count;
-            self.browser.scroll_to_selected = true;
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+            self.browser_move_selection(1);
         }
-        if up && count > 0 {
-            self.browser.selected = (self.browser.selected + count - 1) % count;
-            self.browser.scroll_to_selected = true;
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+            self.browser_move_selection(-1);
         }
 
         let mods = ui.input(|i| i.modifiers);
@@ -1181,15 +1438,20 @@ impl Glyph {
         // text in the field it stays a text caret key.
         let right = bare && ui.input(|i| i.key_pressed(Key::ArrowRight));
         if right && self.browser.filter.is_empty() {
-            if let Some(BrowseRow::Dir(path)) = self.browser_row(self.browser.selected) {
+            if let Some(BrowserRow::Dir { path, .. }) | Some(BrowserRow::Parent { path, .. }) =
+                self.browser.rows.get(self.browser.selected)
+            {
+                let path = path.clone();
                 self.browser_enter_dir(path);
             }
             return;
         }
 
         if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Enter)) {
-            let target = match self.browser_row(self.browser.selected) {
-                Some(BrowseRow::Dir(path)) | Some(BrowseRow::GoTo(path)) => path,
+            let target = match self.browser.rows.get(self.browser.selected) {
+                Some(BrowserRow::Dir { path, .. })
+                | Some(BrowserRow::Parent { path, .. })
+                | Some(BrowserRow::GoTo { path }) => path.clone(),
                 _ => self.browser.dir.clone(),
             };
             self.browser.open = false;
@@ -1199,17 +1461,37 @@ impl Glyph {
         }
 
         if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
-            match self.browser_row(self.browser.selected) {
-                Some(BrowseRow::GoTo(path)) | Some(BrowseRow::Dir(path)) => {
-                    self.browser_enter_dir(path)
-                }
-                Some(BrowseRow::File(path)) => {
-                    self.browser.open = false;
-                    self.open_file(path);
-                }
-                None => {}
+            self.browser_activate(self.browser.selected);
+        }
+    }
+
+    /// Places reachable in one click: workspace, home, desktop, downloads,
+    /// then the drives.
+    fn browser_places(&self) -> Vec<(String, PathBuf)> {
+        let mut out: Vec<(String, PathBuf)> = Vec::new();
+        let mut seen: Vec<PathBuf> = Vec::new();
+        let home = dirs::home_dir();
+        let candidates: [(&str, Option<PathBuf>); 4] = [
+            ("workspace", self.workspace_root.clone()),
+            ("home", home.clone()),
+            ("desktop", home.as_ref().map(|h| h.join("Desktop"))),
+            ("downloads", home.as_ref().map(|h| h.join("Downloads"))),
+        ];
+        for (label, path) in candidates {
+            let Some(path) = path else { continue };
+            if path.is_dir() && !seen.contains(&path) {
+                seen.push(path.clone());
+                out.push((label.to_string(), path));
             }
         }
+        for letter in b'C'..=b'Z' {
+            let drive = PathBuf::from(format!("{}:\\", letter as char));
+            if drive.is_dir() && !seen.contains(&drive) {
+                seen.push(drive.clone());
+                out.push((format!("{}:", letter as char), drive));
+            }
+        }
+        out
     }
 
     #[allow(deprecated)]
@@ -1217,8 +1499,8 @@ impl Glyph {
         if !self.browser.open {
             return;
         }
-        self.rebuild_view();
-        let count = self.browser_row_count();
+        self.rebuild_rows();
+        let count = self.browser_rows_len();
         self.browser.selected = if count == 0 {
             0
         } else {
@@ -1227,142 +1509,211 @@ impl Glyph {
 
         let focus = self.browser.focus;
         self.browser.focus = false;
+        let places = self.browser_places();
+        let current_dir = self.browser.dir.clone();
 
         let mut clicked: Option<usize> = None;
+        let mut activated: Option<usize> = None;
         let mut nav: Option<PathBuf> = None;
+        let mut place: Option<PathBuf> = None;
         let mut as_workspace: Option<PathBuf> = None;
         let mut filter_changed = false;
 
         let theme = self.theme.clone();
         let browser = &mut self.browser;
-        let go = browser.go_target.clone();
-        let has_go = go.is_some();
-        let total = browser.view.len() + usize::from(has_go);
+        let row_h = (theme.font_size * 1.6).max(30.0);
         let accent_soft = row_accent(&theme);
-        let small = egui::FontId::monospace(12.0);
 
         let frame = theme.modal_frame();
-        centered_modal("glyph-browser", 1.0)
+        let area = egui::Modal::default_area(egui::Id::new("glyph-browser"))
+            .anchor(egui::Align2::CENTER_TOP, [0.0, 72.0]);
+        egui::Modal::new(egui::Id::new("glyph-browser"))
+            .area(area)
             .backdrop_color(faded_backdrop(&theme, 150.0, 1.0))
             .frame(frame)
             .show(ctx, |ui| {
-                ui.set_width(640.0);
+                let screen = ctx.content_rect();
+                let width = 720.0_f32.min(screen.width() - 48.0);
+                let list_max = (row_h * 9.0).min(screen.height() - 300.0).max(row_h * 3.0);
+                ui.set_width(width);
 
-                // Breadcrumbs: every ancestor is one click away.
+                // Breadcrumbs + the workspace action.
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    let action_w = ui
-                        .fonts_mut(|f| {
-                            f.layout_no_wrap(
-                                "set as workspace".to_string(),
-                                small.clone(),
-                                theme.muted,
-                            )
-                        })
-                        .size()
-                        .x;
-                    if let Some(target) = breadcrumb(
-                        ui,
-                        &theme,
-                        &browser.dir,
-                        ui.available_width() - action_w - 24.0,
-                    ) {
+                    let chip_w = 120.0;
+                    if let Some(target) =
+                        breadcrumb(ui, &theme, &browser.dir, ui.available_width() - chip_w)
+                    {
                         nav = Some(target);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let response = ui.add(
-                            egui::Label::new(
-                                egui::RichText::new("set as workspace")
-                                    .font(small.clone())
-                                    .color(theme.muted),
-                            )
-                            .sense(egui::Sense::click()),
-                        );
-                        if response.hovered() {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        if response.clicked() {
+                        if browser_chip(ui, &theme, "set workspace", false).clicked() {
                             as_workspace = Some(browser.dir.clone());
                         }
                     });
                 });
-                ui.add_space(6.0);
+                ui.add_space(10.0);
 
-                let response = ui.add(
-                    TextEdit::singleline(&mut browser.filter)
-                        .id(egui::Id::new("glyph-browser-filter"))
-                        .font(theme.font_id())
-                        .hint_text("Filter this folder, or type a path…")
-                        .desired_width(f32::INFINITY),
-                );
-                if focus {
-                    response.request_focus();
-                }
-                if response.changed() {
-                    filter_changed = true;
-                    browser.selected = 0;
-                    browser.scroll_to_selected = true;
-                }
+                // Search field with its own calm frame.
+                let field_id = egui::Id::new("glyph-browser-filter");
+                let focused = ui.memory(|m| m.has_focus(field_id));
+                let field_stroke = if focused {
+                    egui::Stroke::new(1.0, theme.accent)
+                } else {
+                    egui::Stroke::new(1.0, theme.hairline)
+                };
+                egui::Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(
+                        theme.hairline.r(),
+                        theme.hairline.g(),
+                        theme.hairline.b(),
+                        130,
+                    ))
+                    .stroke(field_stroke)
+                    .corner_radius(8)
+                    .inner_margin(egui::Margin::symmetric(12, 9))
+                    .show(ui, |ui| {
+                        let response = ui.add(
+                            TextEdit::singleline(&mut browser.filter)
+                                .id(field_id)
+                                .font(theme.font_id())
+                                .hint_text("Filter this folder, or type a path…")
+                                .frame(egui::Frame::NONE)
+                                .margin(egui::Margin::ZERO)
+                                .desired_width(f32::INFINITY),
+                        );
+                        if focus {
+                            response.request_focus();
+                        }
+                        if response.changed() {
+                            filter_changed = true;
+                            browser.rows_key = None;
+                            browser.selected = 0;
+                            browser.scroll_to_selected = true;
+                        }
+                    });
                 ui.add_space(8.0);
 
-                if total == 0 {
+                // Places: one click to anywhere useful. Kept visible while
+                // filtering too, so the overlay never changes height.
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                    for (label, path) in &places {
+                        let active = *path == current_dir;
+                        if browser_chip(ui, &theme, label, active).clicked() {
+                            place = Some(path.clone());
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+
+                if count == 0 {
+                    let message = if browser.filter.trim().is_empty() {
+                        "This folder is empty"
+                    } else {
+                        "No matches — type a path, or press ← to go up"
+                    };
                     ui.label(
-                        egui::RichText::new("Empty folder")
-                            .small()
+                        egui::RichText::new(message)
+                            .font(egui::FontId::monospace(13.0))
                             .color(theme.muted),
                     );
                 } else {
-                    egui::ScrollArea::vertical().max_height(430.0).show_rows(
+                    egui::ScrollArea::vertical().max_height(list_max).show_rows(
                         ui,
-                        26.0,
-                        total,
+                        row_h,
+                        count,
                         |ui, range| {
                             for row in range {
                                 let selected = row == browser.selected;
-                                let job = if has_go && row == 0 {
-                                    let target = go.as_ref().expect("go target");
-                                    let mut job = egui::text::LayoutJob::default();
-                                    job.append(
-                                        "go to  ",
-                                        0.0,
-                                        egui::text::TextFormat::simple(
-                                            theme.font_id(),
-                                            theme.accent,
-                                        ),
-                                    );
-                                    job.append(
-                                        &clean_path_display(target),
-                                        0.0,
-                                        egui::text::TextFormat::simple(theme.font_id(), theme.fg),
-                                    );
-                                    job
-                                } else {
-                                    let index = row - usize::from(has_go);
-                                    let Some(entry) = browser
-                                        .view
-                                        .get(index)
-                                        .and_then(|&i| browser.entries.get(i))
-                                    else {
-                                        continue;
-                                    };
-                                    let mut name = entry.name.clone();
-                                    if entry.is_dir && entry.name != ".." {
-                                        name.push('/');
+                                let item = &browser.rows[row];
+                                if let BrowserRow::Section(label) = item {
+                                    browser_section_row(ui, label, row_h, &theme);
+                                    continue;
+                                }
+                                let (job, tag) = match item {
+                                    BrowserRow::GoTo { path } => {
+                                        let mut job = egui::text::LayoutJob::default();
+                                        job.append(
+                                            "go to  ",
+                                            0.0,
+                                            egui::text::TextFormat::simple(
+                                                egui::FontId::monospace(theme.font_size - 2.0),
+                                                theme.accent,
+                                            ),
+                                        );
+                                        job.append(
+                                            &clean_path_display(path),
+                                            0.0,
+                                            egui::text::TextFormat::simple(
+                                                theme.font_id(),
+                                                theme.fg,
+                                            ),
+                                        );
+                                        (job, None)
                                     }
-                                    let color = if entry.is_dir { theme.fg } else { theme.muted };
-                                    let mut job = egui::text::LayoutJob::default();
-                                    job.append(
-                                        &name,
-                                        0.0,
-                                        egui::text::TextFormat::simple(theme.font_id(), color),
-                                    );
-                                    job
+                                    BrowserRow::Parent { name, .. }
+                                    | BrowserRow::Dir { name, .. } => {
+                                        let mut job = egui::text::LayoutJob::default();
+                                        let glyph = if matches!(item, BrowserRow::Parent { .. }) {
+                                            "↑  "
+                                        } else {
+                                            "›  "
+                                        };
+                                        job.append(
+                                            glyph,
+                                            0.0,
+                                            egui::text::TextFormat::simple(
+                                                theme.font_id(),
+                                                theme.accent,
+                                            ),
+                                        );
+                                        append_highlighted(&mut job, name, &browser.filter, &theme);
+                                        (job, None)
+                                    }
+                                    BrowserRow::File { name, path } => {
+                                        let mut job = egui::text::LayoutJob::default();
+                                        job.append(
+                                            "   ",
+                                            0.0,
+                                            egui::text::TextFormat::simple(
+                                                theme.font_id(),
+                                                theme.muted,
+                                            ),
+                                        );
+                                        append_highlighted(&mut job, name, &browser.filter, &theme);
+                                        (job, ext_tag(path))
+                                    }
+                                    BrowserRow::WorkspaceFile { display, path } => {
+                                        let char_w =
+                                            ui.fonts_mut(|f| f.glyph_width(&theme.font_id(), 'M'));
+                                        let budget = ((ui.available_width() / char_w).floor()
+                                            as usize)
+                                            .saturating_sub(10)
+                                            .max(16);
+                                        (
+                                            file_row_text(display, &theme, false, budget),
+                                            ext_tag(path),
+                                        )
+                                    }
+                                    BrowserRow::Section(_) => continue,
                                 };
-                                let response = browser_row(ui, job, selected, accent_soft);
+                                let response = browser_list_row(
+                                    ui,
+                                    job,
+                                    tag.as_deref(),
+                                    selected,
+                                    row_h,
+                                    &theme,
+                                    accent_soft,
+                                );
                                 if selected && browser.scroll_to_selected {
                                     response.scroll_to_me(Some(egui::Align::Center));
                                 }
-                                if response.clicked() {
+                                if response.double_clicked() {
+                                    clicked = Some(row);
+                                    activated = Some(row);
+                                } else if response.clicked() {
                                     clicked = Some(row);
                                 }
                             }
@@ -1371,18 +1722,22 @@ impl Glyph {
                     browser.scroll_to_selected = false;
                 }
 
-                ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new("↵ open   ← up   → in   Ctrl+↵ workspace   esc close")
-                        .small()
-                        .color(theme.muted),
-                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    key_hint(ui, &theme, "↵", "open");
+                    key_hint(ui, &theme, "←", "up");
+                    key_hint(ui, &theme, "→", "in");
+                    key_hint(ui, &theme, "Ctrl+↵", "workspace");
+                    key_hint(ui, &theme, "esc", "close");
+                });
             });
 
         if filter_changed {
-            self.rebuild_view();
+            self.rebuild_rows();
+            self.select_first_entry();
         }
-        if let Some(target) = nav {
+        if let Some(target) = nav.or(place) {
             self.browser_enter_dir(target);
         }
         if let Some(target) = as_workspace {
@@ -1392,16 +1747,9 @@ impl Glyph {
         }
         if let Some(row) = clicked {
             self.browser.selected = row;
-            match self.browser_row(row) {
-                Some(BrowseRow::GoTo(path)) | Some(BrowseRow::Dir(path)) => {
-                    self.browser_enter_dir(path)
-                }
-                Some(BrowseRow::File(path)) => {
-                    self.browser.open = false;
-                    self.open_file(path);
-                }
-                None => {}
-            }
+        }
+        if let Some(row) = activated {
+            self.browser_activate(row);
         }
     }
 
@@ -2701,12 +3049,15 @@ impl Glyph {
     }
 
     pub(crate) fn browser_visible_names(&mut self) -> Vec<String> {
-        self.rebuild_view();
+        self.rebuild_rows();
         self.browser
-            .view
+            .rows
             .iter()
-            .filter_map(|&i| self.browser.entries.get(i))
-            .map(|entry| entry.name.clone())
+            .filter_map(|row| match row {
+                BrowserRow::Dir { name, .. } | BrowserRow::File { name, .. } => Some(name.clone()),
+                BrowserRow::WorkspaceFile { display, .. } => Some(display.clone()),
+                _ => None,
+            })
             .collect()
     }
 
@@ -2720,8 +3071,10 @@ impl Glyph {
 
     pub(crate) fn set_browser_filter(&mut self, filter: &str) {
         self.browser.filter = filter.to_string();
+        self.browser.rows_key = None;
         self.browser.selected = 0;
-        self.rebuild_view();
+        self.rebuild_rows();
+        self.select_first_entry();
     }
 
     pub(crate) fn run_reveal_command(&mut self) {
@@ -2937,6 +3290,8 @@ impl eframe::App for Glyph {
                     // Fresh index — any cached file results are stale.
                     self.switcher_cache = None;
                     self.palette_cache = None;
+                    // Workspace matches join the Open overlay once indexed.
+                    self.browser.rows_key = None;
                 }
                 Err(error) => self.workspace_error = Some(error),
             }
