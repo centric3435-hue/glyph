@@ -2,6 +2,7 @@
 
 use crate::editor::{self, EditorState, FindMarker};
 use crate::highlight_worker::HighlightHandle;
+use crate::index_worker::{IndexEvent, IndexWorker};
 use crate::project_worker::ProjectWorker;
 use crate::save_worker::SaveHandle;
 use crate::theme::{Theme, ThemeName};
@@ -9,6 +10,7 @@ use crate::workspace_worker::WorkspaceWorker;
 use eframe::egui::{self, Color32, Key, Modifiers, TextEdit};
 use glyph_core::buffer::Buffer;
 use glyph_core::fs;
+use glyph_core::global_index::GlobalIndex;
 use glyph_core::highlight::lang_for_path;
 #[cfg(test)]
 use glyph_core::highlight::{Span, Style};
@@ -87,11 +89,13 @@ impl Default for Settings {
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 enum FinderMode {
-    /// Ctrl+P: files in the current project.
+    /// Ctrl+P: files in the current workspace only.
     #[default]
     Files,
-    /// Ctrl+O: pick a workspace.
-    Workspaces,
+    /// Ctrl+O: files and folders anywhere on the local drives.
+    Global,
+    /// Ctrl+R: recent workspaces.
+    Recent,
 }
 
 #[derive(Default)]
@@ -356,9 +360,19 @@ fn command_list() -> &'static [CommandDef] {
                 run: |glyph, _ctx| glyph.open_save_as(),
             },
             CommandDef {
-                label: "Open workspace…",
+                label: "Find file or folder anywhere",
                 shortcut: "Ctrl+O",
-                run: |glyph, _ctx| glyph.open_finder(FinderMode::Workspaces),
+                run: |glyph, _ctx| glyph.open_finder(FinderMode::Global),
+            },
+            CommandDef {
+                label: "Recent projects",
+                shortcut: "Ctrl+R",
+                run: |glyph, _ctx| glyph.open_finder(FinderMode::Recent),
+            },
+            CommandDef {
+                label: "Rebuild file index",
+                shortcut: "",
+                run: |glyph, _ctx| glyph.rebuild_global_index(),
             },
             CommandDef {
                 label: "Use this folder as workspace",
@@ -564,13 +578,15 @@ fn file_result_job(
     let budget = max_chars.saturating_sub(name.chars().count());
     let mut job = egui::text::LayoutJob::default();
     if !parent.is_empty() {
-        job.append(
+        append_highlighted(
+            &mut job,
             &fit_head(&parent, budget),
-            0.0,
-            egui::text::TextFormat::simple(theme.font_id(), theme.muted),
+            query,
+            theme,
+            theme.muted,
         );
     }
-    append_highlighted(&mut job, &name, query, theme);
+    append_highlighted(&mut job, &name, query, theme, theme.fg);
     job
 }
 
@@ -593,13 +609,15 @@ fn workspace_result_job(
         egui::text::TextFormat::simple(theme.font_id(), theme.accent),
     );
     if !parent.is_empty() {
-        job.append(
+        append_highlighted(
+            &mut job,
             &fit_head(&parent, budget),
-            0.0,
-            egui::text::TextFormat::simple(theme.font_id(), theme.muted),
+            query,
+            theme,
+            theme.muted,
         );
     }
-    append_highlighted(&mut job, &name, query, theme);
+    append_highlighted(&mut job, &name, query, theme, theme.fg);
     job
 }
 
@@ -614,27 +632,33 @@ fn ext_tag(path: &Path) -> Option<String> {
     (1..=4).contains(&ext.len()).then_some(ext)
 }
 
-/// Append `text` to a job, tinting the characters that matched `query`.
-/// Filtering then explains itself instead of just reordering rows.
-fn append_highlighted(job: &mut egui::text::LayoutJob, text: &str, query: &str, theme: &Theme) {
+/// Append `text` to a job, tinting the characters that matched `query` and
+/// leaving the rest in `base`. Filtering then explains itself.
+fn append_highlighted(
+    job: &mut egui::text::LayoutJob,
+    text: &str,
+    query: &str,
+    theme: &Theme,
+    base: Color32,
+) {
     let q: Vec<char> = query.trim().to_lowercase().chars().collect();
     if q.is_empty() {
         job.append(
             text,
             0.0,
-            egui::text::TextFormat::simple(theme.font_id(), theme.fg),
+            egui::text::TextFormat::simple(theme.font_id(), base),
         );
         return;
     }
     let mut qi = 0usize;
     let mut run = String::new();
-    let mut run_color = theme.fg;
+    let mut run_color = base;
     for ch in text.chars() {
         let matched = qi < q.len() && ch.to_lowercase().eq(std::iter::once(q[qi]));
         if matched {
             qi += 1;
         }
-        let color = if matched { theme.accent } else { theme.fg };
+        let color = if matched { theme.accent } else { base };
         if color != run_color && !run.is_empty() {
             job.append(
                 &run,
@@ -795,6 +819,10 @@ pub struct Glyph {
     projects: Vec<PathBuf>,
     projects_scanned_at: Option<Instant>,
     project_roots_setting: Vec<String>,
+    /// Every `.py/.java/.md/.txt` on the local drives, for Ctrl+O.
+    global_index: GlobalIndex,
+    index_worker: IndexWorker,
+    index_checked_at: Option<Instant>,
     workspace_error: Option<String>,
     recent: Vec<RecentEntry>,
     finder: FinderState,
@@ -863,6 +891,9 @@ impl Glyph {
             projects: load_projects_in(settings_dir.as_deref()),
             projects_scanned_at: None,
             project_roots_setting: settings.project_roots.clone(),
+            global_index: GlobalIndex::default(),
+            index_worker: IndexWorker::new(),
+            index_checked_at: None,
             workspace_error: None,
             recent: load_recent_in(settings_dir.as_deref()),
             finder: FinderState::default(),
@@ -882,6 +913,8 @@ impl Glyph {
         // inject their project list instead of touching the real disk).
         #[cfg(not(test))]
         app.start_project_scan();
+        #[cfg(not(test))]
+        app.start_global_index();
         if let Some(path) = initial_path {
             app.record_open(&path);
         } else {
@@ -993,7 +1026,8 @@ impl Glyph {
             .unwrap_or_else(|| PathBuf::from("."))
     }
 
-    /// Ctrl+P opens files; Ctrl+O opens the workspace picker.
+    /// Ctrl+P opens files in the workspace; Ctrl+O searches the whole PC;
+    /// Ctrl+R lists recent workspaces.
     fn open_finder(&mut self, mode: FinderMode) {
         self.palette.open = false;
         self.save_as.open = false;
@@ -1005,8 +1039,11 @@ impl Glyph {
         self.finder.focus = true;
         self.finder.scroll_to_selected = false;
         self.finder_cache = None;
-        if mode == FinderMode::Workspaces {
+        if matches!(mode, FinderMode::Global | FinderMode::Recent) {
             self.start_project_scan_if_stale();
+        }
+        if mode == FinderMode::Global {
+            self.ensure_global_index_fresh();
         }
     }
 
@@ -1039,25 +1076,6 @@ impl Glyph {
         }
     }
 
-    /// Project-relative display where possible, absolute otherwise.
-    fn path_display(&self, path: &Path) -> String {
-        if let Some(root) = &self.workspace_root {
-            if let Ok(relative) = path.strip_prefix(root) {
-                let mut out = String::new();
-                for component in relative.components() {
-                    if !out.is_empty() {
-                        out.push('/');
-                    }
-                    out.push_str(&component.as_os_str().to_string_lossy());
-                }
-                if !out.is_empty() {
-                    return out;
-                }
-            }
-        }
-        clean_path_display(path).replace('\\', "/")
-    }
-
     /// `C:\Users\me\dev\app` → `~/dev/app`, for workspace rows.
     fn compact_path(&self, path: &Path) -> String {
         let cleaned = clean_path_display(path).replace('\\', "/");
@@ -1074,11 +1092,50 @@ impl Glyph {
         cleaned
     }
 
+    /// True when a folder is worth offering as a workspace: a known project
+    /// root, or a folder outside every project (never `project/src/...`).
+    fn dir_is_useful(&self, dir: &Path) -> bool {
+        if self.projects.iter().any(|project| project == dir) {
+            return true;
+        }
+        !self.projects.iter().any(|project| dir.starts_with(project))
+    }
+
+    /// The project root that owns `file`, preferring the current workspace.
+    fn nearest_project_root(&self, file: &Path) -> Option<PathBuf> {
+        if let Some(workspace) = &self.workspace_root {
+            if file.starts_with(workspace) {
+                return Some(workspace.clone());
+            }
+        }
+        self.projects
+            .iter()
+            .filter(|project| file.starts_with(project))
+            .max_by_key(|project| project.components().count())
+            .cloned()
+            .or_else(|| file.parent().map(Path::to_path_buf))
+    }
+
+    /// Open a file found by the global finder, adopting its project so the
+    /// next Ctrl+P is scoped correctly.
+    fn open_global_file(&mut self, path: PathBuf) {
+        let already_here = self
+            .workspace_root
+            .as_ref()
+            .is_some_and(|workspace| path.starts_with(workspace));
+        if !already_here {
+            if let Some(root) = self.nearest_project_root(&path) {
+                self.set_workspace(root);
+            }
+        }
+        self.open_file(path);
+    }
+
     /// Rows for the current mode and query, cached per query.
     ///
-    /// Ctrl+P: files anywhere in the indexed workspace.
-    /// Ctrl+O: recent workspaces plus every project found by the background
-    /// scan. Neither mode ever lists the other's kind.
+    /// Ctrl+P: files in the chosen workspace only.
+    /// Ctrl+O: files **and** folders anywhere on the local drives.
+    /// Ctrl+R: recent workspaces.
     fn finder_rows(&mut self) -> Vec<FinderRow> {
         let query = self.finder.query.clone();
         if let Some((cached, rows)) = &self.finder_cache {
@@ -1094,31 +1151,13 @@ impl Glyph {
 
         match mode {
             FinderMode::Files => {
-                if q.is_empty() {
-                    for entry in self.recent.iter().take(8) {
-                        rows.push(FinderRow::File {
-                            display: self.path_display(&entry.path),
-                            path: entry.path.clone(),
-                            score: 0,
-                        });
-                    }
-                } else if let Some(index) = self.workspace.as_ref() {
-                    for found in index.search(&q, &self.recent, unix_now(), 12) {
-                        rows.push(FinderRow::File {
-                            display: found.display,
-                            path: found.path,
-                            score: found.score,
-                        });
-                    }
-                } else {
-                    // Indexing (or no workspace): recents still answer.
-                    for entry in &self.recent {
-                        let display = self.path_display(&entry.path);
-                        if let Some(score) = glyph_core::workspace::fuzzy_score(&display, &q) {
+                if !q.is_empty() {
+                    if let Some(index) = self.workspace.as_ref() {
+                        for found in index.search(&q, &self.recent, unix_now(), FINDER_LIMIT) {
                             rows.push(FinderRow::File {
-                                display,
-                                path: entry.path.clone(),
-                                score,
+                                display: found.display,
+                                path: found.path,
+                                score: found.score,
                             });
                         }
                     }
@@ -1134,25 +1173,118 @@ impl Glyph {
                     );
                 }
             }
-            FinderMode::Workspaces => {
+            FinderMode::Global => {
+                if !q.is_empty() {
+                    let mut ranked: Vec<(i64, FinderRow)> = Vec::new();
+                    let mut push_folder = |bonus: i64, path: PathBuf, display: String| {
+                        ranked.push((
+                            bonus,
+                            FinderRow::Workspace {
+                                display,
+                                path,
+                                score: bonus,
+                            },
+                        ));
+                    };
+
+                    // The current workspace is always worth offering.
+                    if let Some(workspace) = &self.workspace_root {
+                        if workspace.is_dir() {
+                            let display = self.compact_path(workspace);
+                            if glyph_core::workspace::fuzzy_score(&display, &q).is_some() {
+                                push_folder(10_000, workspace.clone(), display);
+                            }
+                        }
+                    }
+                    for workspace in &self.recent_workspaces {
+                        if !workspace.is_dir() {
+                            continue;
+                        }
+                        let display = self.compact_path(workspace);
+                        if glyph_core::workspace::fuzzy_score(&display, &q).is_some() {
+                            push_folder(9_000, workspace.clone(), display);
+                        }
+                    }
+                    for project in &self.projects {
+                        if !project.is_dir() {
+                            continue;
+                        }
+                        let display = self.compact_path(project);
+                        if glyph_core::workspace::fuzzy_score(&display, &q).is_some() {
+                            push_folder(8_000, project.clone(), display);
+                        }
+                    }
+
+                    // Folders that contain indexed files, outside project
+                    // interiors (`project/src/...` is not a workspace).
+                    for (rank, index) in self
+                        .global_index
+                        .search_dirs(&q, 40)
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let dir = &self.global_index.dirs()[index];
+                        if !self.dir_is_useful(&dir.path) {
+                            continue;
+                        }
+                        let display = self.compact_path(&dir.path);
+                        ranked.push((
+                            7_000 - rank as i64 * 5,
+                            FinderRow::Workspace {
+                                display,
+                                path: dir.path.clone(),
+                                score: 0,
+                            },
+                        ));
+                    }
+
+                    for (rank, index) in self
+                        .global_index
+                        .search_files(&q, 80)
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let file = &self.global_index.files()[index];
+                        let mut score = 5_000 - rank as i64 * 5;
+                        if self
+                            .workspace_root
+                            .as_ref()
+                            .is_some_and(|root| file.path.starts_with(root))
+                        {
+                            score += 3_000;
+                        }
+                        if self.recent.iter().any(|recent| recent.path == file.path) {
+                            score += 1_000;
+                        }
+                        ranked.push((
+                            score,
+                            FinderRow::File {
+                                display: self.compact_path(&file.path),
+                                path: file.path.clone(),
+                                score,
+                            },
+                        ));
+                    }
+
+                    ranked.sort_by(|(sa, a), (sb, b)| {
+                        sb.cmp(sa).then_with(|| a.display().cmp(&b.display()))
+                    });
+                    rows.extend(ranked.into_iter().map(|(_, row)| row));
+                }
+                if let Some((path, is_dir)) = typed {
+                    rows.retain(|row| row.path() != path);
+                    rows.insert(0, FinderRow::GoTo { path, is_dir });
+                }
+            }
+            FinderMode::Recent => {
                 if q.is_empty() {
-                    for workspace in self.recent_workspaces.iter().take(6) {
+                    for workspace in self.recent_workspaces.iter().take(12) {
                         if !workspace.is_dir() {
                             continue;
                         }
                         rows.push(FinderRow::Workspace {
                             display: self.compact_path(workspace),
                             path: workspace.clone(),
-                            score: 0,
-                        });
-                    }
-                    for project in self.projects.iter().take(12) {
-                        if !project.is_dir() || self.recent_workspaces.contains(project) {
-                            continue;
-                        }
-                        rows.push(FinderRow::Workspace {
-                            display: self.compact_path(project),
-                            path: project.clone(),
                             score: 0,
                         });
                     }
@@ -1166,19 +1298,6 @@ impl Glyph {
                             rows.push(FinderRow::Workspace {
                                 display,
                                 path: workspace.clone(),
-                                score,
-                            });
-                        }
-                    }
-                    for project in &self.projects {
-                        if !project.is_dir() {
-                            continue;
-                        }
-                        let display = self.compact_path(project);
-                        if let Some(score) = glyph_core::workspace::fuzzy_score(&display, &q) {
-                            rows.push(FinderRow::Workspace {
-                                display,
-                                path: project.clone(),
                                 score,
                             });
                         }
@@ -1213,16 +1332,25 @@ impl Glyph {
     }
 
     fn finder_activate(&mut self, row: usize) {
+        let mode = self.finder.mode;
         let Some(item) = self.finder_rows().get(row).cloned() else {
             return;
         };
         self.finder.open = false;
         match item {
-            FinderRow::File { path, .. } => self.open_file(path),
+            FinderRow::File { path, .. } => {
+                if mode == FinderMode::Global {
+                    self.open_global_file(path);
+                } else {
+                    self.open_file(path);
+                }
+            }
             FinderRow::Workspace { path, .. } => self.set_workspace(path),
             FinderRow::GoTo { path, is_dir } => {
                 if is_dir {
                     self.set_workspace(path);
+                } else if mode == FinderMode::Global {
+                    self.open_global_file(path);
                 } else {
                     self.open_file(path);
                 }
@@ -1276,18 +1404,20 @@ impl Glyph {
         let mode = self.finder.mode;
         let indexing = self.workspace_root.is_some() && self.workspace.is_none();
         let has_workspace = self.workspace_root.is_some();
-        let scanning = self.project_worker.scanning;
+        let global_busy = self.index_worker.busy;
+        let global_progress = self.index_worker.progress;
         let hint = match mode {
             FinderMode::Files => match self.workspace_root.as_ref().and_then(|p| p.file_name()) {
                 Some(name) => format!("Search {}…", name.to_string_lossy()),
                 None => "Search this project…".to_string(),
             },
-            FinderMode::Workspaces => "Search workspaces…".to_string(),
+            FinderMode::Global => "Search files and folders on this PC…".to_string(),
+            FinderMode::Recent => "Filter recent projects…".to_string(),
         };
-        let enter_label = if mode == FinderMode::Workspaces {
-            "use workspace"
-        } else {
-            "open"
+        let enter_label = match mode {
+            FinderMode::Global => "open / workspace",
+            FinderMode::Recent => "use workspace",
+            FinderMode::Files => "open",
         };
         let searching = !self.finder.query.trim().is_empty();
 
@@ -1354,6 +1484,19 @@ impl Glyph {
                     );
                     ui.add_space(4.0);
                 }
+                if mode == FinderMode::Global && global_busy {
+                    let status = if global_progress == 0 {
+                        "Indexing drives…".to_string()
+                    } else {
+                        format!("Indexing drives… {} files", global_progress)
+                    };
+                    ui.label(
+                        egui::RichText::new(status)
+                            .font(egui::FontId::monospace(11.0))
+                            .color(theme.muted),
+                    );
+                    ui.add_space(4.0);
+                }
 
                 if count == 0 {
                     let message = match mode {
@@ -1361,18 +1504,23 @@ impl Glyph {
                             if searching {
                                 "No matches in this project"
                             } else if has_workspace {
-                                "Start typing to search this project"
+                                "Type a file name"
                             } else {
                                 "No workspace — press Ctrl+O to choose one"
                             }
                         }
-                        FinderMode::Workspaces => {
+                        FinderMode::Global => {
                             if searching {
-                                "No matching workspaces"
-                            } else if scanning {
-                                "Scanning for projects…"
+                                "No matches on this PC"
                             } else {
-                                "No projects yet — type a folder path"
+                                "Type a name, folder, or path"
+                            }
+                        }
+                        FinderMode::Recent => {
+                            if searching {
+                                "No matching recent projects"
+                            } else {
+                                "No recent projects yet"
                             }
                         }
                     };
@@ -1573,6 +1721,49 @@ impl Glyph {
             .is_none_or(|at| at.elapsed() >= Duration::from_secs(300));
         if stale {
             self.start_project_scan();
+        }
+    }
+
+    fn file_index_cache(&self) -> Option<PathBuf> {
+        config_root(self.settings_dir.as_deref()).map(|root| root.join("files.txt"))
+    }
+
+    #[cfg(not(test))]
+    fn start_global_index(&mut self) {
+        if let Some(cache) = self.file_index_cache() {
+            self.index_worker
+                .start(cache, Duration::from_secs(6 * 60 * 60));
+            self.index_checked_at = Some(Instant::now());
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    fn start_global_index(&mut self) {}
+
+    #[cfg(not(test))]
+    fn ensure_global_index_fresh(&mut self) {
+        let stale = self
+            .index_checked_at
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(6 * 60 * 60));
+        if stale && !self.index_worker.busy {
+            if let Some(cache) = self.file_index_cache() {
+                self.index_worker.rescan(cache);
+            }
+            self.index_checked_at = Some(Instant::now());
+        }
+    }
+
+    #[cfg(test)]
+    fn ensure_global_index_fresh(&mut self) {}
+
+    fn rebuild_global_index(&mut self) {
+        if self.index_worker.busy {
+            return;
+        }
+        if let Some(cache) = self.file_index_cache() {
+            self.index_worker.rescan(cache);
+            self.index_checked_at = Some(Instant::now());
         }
     }
 
@@ -2727,6 +2918,11 @@ impl Glyph {
         self.finder_cache = None;
     }
 
+    pub(crate) fn set_global_index_for_test(&mut self, paths: Vec<PathBuf>) {
+        self.global_index = GlobalIndex::from_paths(paths);
+        self.finder_cache = None;
+    }
+
     pub(crate) fn current_path(&self) -> Option<PathBuf> {
         self.buffer.path().map(Path::to_path_buf)
     }
@@ -2808,9 +3004,9 @@ impl eframe::App for Glyph {
         // Ctrl+O is the workspace picker; Ctrl+P searches the project's files.
         // Ctrl+Shift+O stays as an alias for the picker.
         if ui.input_mut(|i| i.consume_key(shift_ctrl, Key::O)) {
-            self.open_finder(FinderMode::Workspaces);
+            self.open_finder(FinderMode::Global);
         } else if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::O)) {
-            self.open_finder(FinderMode::Workspaces);
+            self.open_finder(FinderMode::Global);
         }
         // App-level shortcuts (the editor ignores them via the ctrl guard).
         if ui.input_mut(|i| i.consume_key(shift_ctrl, Key::S)) {
@@ -2828,6 +3024,9 @@ impl eframe::App for Glyph {
             && ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::P))
         {
             self.open_finder(FinderMode::Files);
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::R)) {
+            self.open_finder(FinderMode::Recent);
         }
         // Command palette: checked before the lenient Ctrl+P arm so
         // Ctrl+Shift+P is never swallowed by it.
@@ -2878,6 +3077,25 @@ impl eframe::App for Glyph {
             self.projects = projects;
             persist_projects_in(self.settings_dir.as_deref(), &self.projects);
             self.finder_cache = None;
+        }
+        while let Some(event) = self.index_worker.poll() {
+            match event {
+                IndexEvent::Replaced(index) => {
+                    self.global_index = index;
+                    self.index_checked_at = Some(Instant::now());
+                    self.finder_cache = None;
+                }
+                IndexEvent::Batch(files) => {
+                    self.global_index.extend(files);
+                    self.finder_cache = None;
+                }
+                IndexEvent::Progress { .. } => {
+                    self.finder_cache = None;
+                }
+                IndexEvent::Done { .. } => {
+                    self.index_checked_at = Some(Instant::now());
+                }
+            }
         }
 
         self.update_finder(ui);

@@ -1051,7 +1051,7 @@ fn reveal_in_file_pilot_reports_missing_exe_quietly() {
 // ---- Project search: one bar, every depth ------------------------------------
 
 #[test]
-fn finder_empty_query_shows_recents_not_a_dump() {
+fn file_finder_shows_nothing_until_typing() {
     let sample = sample_py();
     let (mut h, _config) = harness_with_fresh_config(&sample, "finder_empty");
     let root = tempfile::Builder::new()
@@ -1067,8 +1067,8 @@ fn finder_empty_query_shows_recents_not_a_dump() {
 
     let results = h.state_mut().finder_results();
     assert!(
-        !results.iter().any(|r| r == "noise.rs"),
-        "empty query must not list workspace files: {results:?}"
+        results.is_empty(),
+        "Ctrl+P must show nothing until you type: {results:?}"
     );
     save_png(&mut h, "finder_empty");
 
@@ -1102,14 +1102,8 @@ fn workspace_picker_lists_projects_and_adopts_them() {
     frames(&mut h, 2);
     let results = h.state_mut().finder_results();
     assert!(
-        results
-            .iter()
-            .any(|r| r.ends_with("glyphpicker") || r.contains("glyphpicker")),
-        "scanned projects listed: {results:?}"
-    );
-    assert!(
-        !results.iter().any(|r| r.ends_with("main.rs")),
-        "workspace picker must not list files: {results:?}"
+        results.is_empty(),
+        "Ctrl+O shows nothing until you type: {results:?}"
     );
 
     h.state_mut().set_finder_query("project");
@@ -1212,6 +1206,150 @@ fn finder_typed_folder_path_sets_workspace() {
             .canonicalize()
             .unwrap(),
         root.path().canonicalize().unwrap()
+    );
+}
+
+#[test]
+fn global_finder_finds_files_anywhere_and_adopts_the_project() {
+    let sample = sample_py();
+    let (mut h, _config) = harness_with_fresh_config(&sample, "global_files");
+    let root = tempfile::Builder::new()
+        .prefix("glyphglobal")
+        .tempdir()
+        .unwrap();
+    let project = root.path().join("project");
+    let file = project.join("src/learning_code/main.py");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "print('global')\n").unwrap();
+    std::fs::write(project.join("readme.md"), "# project\n").unwrap();
+
+    h.state_mut().set_projects_for_test(vec![project.clone()]);
+    h.state_mut()
+        .set_global_index_for_test(vec![file.clone(), project.join("readme.md")]);
+
+    key(&h, eframe::egui::Key::O, true, false);
+    frames(&mut h, 2);
+    assert!(
+        h.state_mut().finder_results().is_empty(),
+        "Ctrl+O starts empty"
+    );
+
+    h.state_mut().set_finder_query("learning_code");
+    frames(&mut h, 2);
+    let results = h.state_mut().finder_results();
+    let index = results
+        .iter()
+        .position(|r| r.ends_with("main.py"))
+        .unwrap_or_else(|| panic!("global file listed: {results:?}"));
+    save_png(&mut h, "global_finder");
+    for _ in 0..index {
+        key(&h, eframe::egui::Key::ArrowDown, false, false);
+        h.step();
+    }
+    key(&h, eframe::egui::Key::Enter, false, false);
+    settle(&mut h, 250);
+
+    assert_eq!(
+        h.state().current_path().unwrap().canonicalize().unwrap(),
+        file.canonicalize().unwrap()
+    );
+    assert_eq!(
+        h.state()
+            .workspace_root_path()
+            .unwrap()
+            .canonicalize()
+            .unwrap(),
+        project.canonicalize().unwrap(),
+        "opening globally adopted the project root"
+    );
+}
+
+#[test]
+fn global_finder_finds_folders_outside_projects() {
+    let sample = sample_py();
+    let (mut h, _config) = harness_with_fresh_config(&sample, "global_folder");
+    let root = tempfile::Builder::new()
+        .prefix("glyphfolder")
+        .tempdir()
+        .unwrap();
+    let folder = root.path().join("standalone_notes");
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("notes.md");
+    std::fs::write(&file, "# notes\n").unwrap();
+    h.state_mut().set_global_index_for_test(vec![file]);
+
+    key(&h, eframe::egui::Key::O, true, false);
+    frames(&mut h, 2);
+    h.state_mut().set_finder_query("standalone_notes");
+    frames(&mut h, 2);
+    let results = h.state_mut().finder_results();
+    let index = results
+        .iter()
+        .position(|r| r.ends_with("standalone_notes/"))
+        .unwrap_or_else(|| panic!("folder listed: {results:?}"));
+    for _ in 0..index {
+        key(&h, eframe::egui::Key::ArrowDown, false, false);
+        h.step();
+    }
+    key(&h, eframe::egui::Key::Enter, false, false);
+    settle(&mut h, 250);
+    assert_eq!(
+        h.state()
+            .workspace_root_path()
+            .unwrap()
+            .canonicalize()
+            .unwrap(),
+        folder.canonicalize().unwrap()
+    );
+}
+
+#[test]
+fn ctrl_r_lists_recent_projects_and_switches() {
+    let sample = sample_py();
+    let (mut h, _config) = harness_with_fresh_config(&sample, "recent_projects");
+    let first = tempfile::Builder::new()
+        .prefix("glyphrecentA")
+        .tempdir()
+        .unwrap();
+    let second = tempfile::Builder::new()
+        .prefix("glyphrecentB")
+        .tempdir()
+        .unwrap();
+
+    h.state_mut()
+        .start_workspace_for_test(first.path().to_path_buf());
+    settle(&mut h, 100);
+    h.state_mut()
+        .start_workspace_for_test(second.path().to_path_buf());
+    settle(&mut h, 100);
+
+    key(&h, eframe::egui::Key::R, true, false);
+    frames(&mut h, 2);
+    let results = h.state_mut().finder_results();
+    assert!(
+        results.iter().any(|r| r.contains("glyphrecentA"))
+            && results.iter().any(|r| r.contains("glyphrecentB")),
+        "recent projects listed: {results:?}"
+    );
+    save_png(&mut h, "recent_projects");
+
+    let index = results
+        .iter()
+        .position(|r| r.contains("glyphrecentA"))
+        .unwrap();
+    for _ in 0..index {
+        key(&h, eframe::egui::Key::ArrowDown, false, false);
+        h.step();
+    }
+    key(&h, eframe::egui::Key::Enter, false, false);
+    settle(&mut h, 250);
+    assert_eq!(
+        h.state()
+            .workspace_root_path()
+            .unwrap()
+            .canonicalize()
+            .unwrap(),
+        first.path().canonicalize().unwrap()
     );
 }
 

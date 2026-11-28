@@ -236,8 +236,13 @@ fn is_noisy_dir(entry: &DirEntry) -> bool {
     let Some(name) = entry.file_name().to_str() else {
         return false;
     };
-    // Case-insensitive: Windows trees are full of "Local Storage",
-    // "Cache", ".GIT" variants that would otherwise flood the index.
+    is_noisy_dir_name(name)
+}
+
+/// Folders that never belong in an index: VCS/build/cache noise and the
+/// Windows system trees. Matched case-insensitively so a global drive scan
+/// does not walk `C:\Windows`, `Program Files`, or a browser cache.
+pub fn is_noisy_dir_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     matches!(
         lower.as_str(),
@@ -274,6 +279,17 @@ fn is_noisy_dir(entry: &DirEntry) -> bool {
             | "crashpad"
             | "leveldb"
             | "shadercache"
+            // Never worth indexing on a whole-drive scan.
+            | "windows"
+            | "windows.old"
+            | "program files"
+            | "program files (x86)"
+            | "programdata"
+            | "appdata"
+            | "$recycle.bin"
+            | "system volume information"
+            | "recovery"
+            | "perflogs"
     )
 }
 

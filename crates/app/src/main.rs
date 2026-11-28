@@ -6,6 +6,7 @@ mod app;
 mod autotest;
 mod editor;
 mod highlight_worker;
+mod index_worker;
 mod project_worker;
 mod save_worker;
 mod theme;

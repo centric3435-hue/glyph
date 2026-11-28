@@ -3,8 +3,9 @@
 pub mod buffer;
 pub mod cursor;
 pub mod fs;
+pub mod global_index;
+pub mod projects;
 pub mod search;
 
 pub mod highlight; // M2
-pub mod projects;
 pub mod workspace; // M3

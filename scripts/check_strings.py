@@ -11,8 +11,10 @@ from pathlib import Path
 NEEDLES = {
     "file finder": "Search this project",
     "file finder empty": "No matches in this project",
-    "workspace picker": "Search workspaces",
-    "workspace picker empty": "No projects yet",
+    "global finder": "Search files and folders on this PC",
+    "global finder empty": "Type a name, folder, or path",
+    "recent projects": "Filter recent projects",
+    "index status": "Indexing drives",
     "workspace tag": "workspace",
 }
 
