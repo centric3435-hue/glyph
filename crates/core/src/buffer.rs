@@ -182,6 +182,13 @@ impl Buffer {
         self.rope.to_string()
     }
 
+    /// A cheap snapshot for background saving. Ropey clones share their
+    /// immutable chunks, so this is O(1) and the UI never materialises the
+    /// whole document as a String.
+    pub fn rope_snapshot(&self) -> Rope {
+        self.rope.clone()
+    }
+
     // ---- editing -----------------------------------------------------------
 
     /// Replace char range [start, end) with `inserted`. Records one

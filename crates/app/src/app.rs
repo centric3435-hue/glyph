@@ -2,6 +2,7 @@
 
 use crate::editor::{self, EditorState, FindMarker};
 use crate::highlight_worker::HighlightHandle;
+use crate::save_worker::SaveHandle;
 use crate::theme::{Theme, ThemeName};
 use crate::workspace_worker::WorkspaceWorker;
 use eframe::egui::{self, Color32, Key, Modifiers, TextEdit};
@@ -17,6 +18,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const HIGHLIGHT_DEBOUNCE: Duration = Duration::from_millis(150);
+const AUTOSAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+const SAVED_FLASH: Duration = Duration::from_millis(1200);
 const RECENT_LIMIT: usize = 200;
 const SWITCHER_LIMIT: usize = 12;
 const WS_SEARCH_MAX_MATCHES: usize = 200;
@@ -178,17 +181,24 @@ struct WsMatch {
     snippet: String,
 }
 
-/// Keyboard-driven file browser — replaces the native file dialogs.
+/// The one Open overlay: folders and files in a single keyboard-driven
+/// list. Replaces the native dialogs — and replaces having two menus.
 #[derive(Default)]
 struct BrowserState {
     open: bool,
-    /// true → Enter on a directory sets it as the workspace.
-    workspace_mode: bool,
     dir: PathBuf,
+    /// Raw listing: pinned rows (`..`, home, drives), then folders, then
+    /// files. Read only when the directory changes, never per frame.
     entries: Vec<BrowseEntry>,
+    /// Filtered indices into `entries`, cached per (dir, filter).
+    view: Vec<usize>,
+    view_key: Option<(PathBuf, String)>,
+    /// A typed path that exists, offered as the first row.
+    go_target: Option<PathBuf>,
     selected: usize,
     filter: String,
     focus: bool,
+    scroll_to_selected: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -198,7 +208,15 @@ struct BrowseEntry {
     is_dir: bool,
 }
 
-/// Path-input overlay for saving untitled buffers.
+/// What activating a browser row does.
+#[derive(Clone, Debug)]
+enum BrowseRow {
+    GoTo(PathBuf),
+    Dir(PathBuf),
+    File(PathBuf),
+}
+
+/// Path-input overlay for "Save as…" (relocating a draft or a saved file).
 #[derive(Default)]
 struct SaveAsState {
     open: bool,
@@ -314,19 +332,33 @@ fn command_list() -> &'static [CommandDef] {
                 run: |glyph, _ctx| glyph.open_switcher(),
             },
             CommandDef {
-                label: "Save file",
+                label: "Save now",
                 shortcut: "Ctrl+S",
-                run: |glyph, _ctx| glyph.save(),
+                run: |glyph, _ctx| glyph.flush_save(),
             },
             CommandDef {
-                label: "Open file…",
+                label: "Save as…",
+                shortcut: "Ctrl+Shift+S",
+                run: |glyph, _ctx| glyph.open_save_as(),
+            },
+            CommandDef {
+                label: "Open file or folder…",
                 shortcut: "Ctrl+O",
-                run: |glyph, _ctx| glyph.open_browser(false),
+                run: |glyph, _ctx| glyph.open_browser(),
             },
             CommandDef {
-                label: "Open workspace…",
-                shortcut: "Ctrl+Shift+O",
-                run: |glyph, _ctx| glyph.open_browser(true),
+                label: "Use this folder as workspace",
+                shortcut: "",
+                run: |glyph, _ctx| {
+                    let dir = glyph.browse_root();
+                    glyph.set_workspace(dir);
+                    glyph.open_switcher();
+                },
+            },
+            CommandDef {
+                label: "Quit glyph",
+                shortcut: "Ctrl+Q",
+                run: |glyph, ctx| glyph.quit(ctx),
             },
             CommandDef {
                 label: "Reveal in File Pilot",
@@ -532,6 +564,108 @@ fn palette_row(
     response
 }
 
+/// A fixed-height browser row: selection pill, faint hover wash, one
+/// truncated line. Fixed height lets the list virtualise with `show_rows`.
+fn browser_row(
+    ui: &mut egui::Ui,
+    job: egui::text::LayoutJob,
+    selected: bool,
+    accent_soft: Color32,
+) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::click());
+    let painter = ui.painter();
+    if selected {
+        painter.rect_filled(rect.shrink2(egui::vec2(0.0, 2.0)), 6.0, accent_soft);
+    } else if response.hovered() {
+        painter.rect_filled(
+            rect.shrink2(egui::vec2(0.0, 2.0)),
+            6.0,
+            Color32::from_rgba_unmultiplied(accent_soft.r(), accent_soft.g(), accent_soft.b(), 18),
+        );
+    }
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(egui::vec2(8.0, 0.0)))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        |ui| {
+            ui.add(egui::Label::new(job).truncate());
+        },
+    );
+    response
+}
+
+/// One-line clickable breadcrumb. Drops leading crumbs when the path is too
+/// long for the row, so it never wraps; every segment is a jump target.
+fn breadcrumb(ui: &mut egui::Ui, theme: &Theme, dir: &Path, max_width: f32) -> Option<PathBuf> {
+    let small = egui::FontId::monospace(12.0);
+    let char_w = ui.fonts_mut(|f| f.glyph_width(&small, 'M'));
+    let sep = "  ›  ";
+
+    let mut chain: Vec<(String, PathBuf)> = Vec::new();
+    let mut ancestors: Vec<PathBuf> = dir.ancestors().map(Path::to_path_buf).collect();
+    ancestors.reverse();
+    for (index, path) in ancestors.iter().enumerate() {
+        let label = if index == 0 {
+            clean_path_display(path)
+        } else {
+            path.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| clean_path_display(path))
+        };
+        if !label.is_empty() {
+            chain.push((label, path.clone()));
+        }
+    }
+
+    let mut start = 0;
+    while chain.len() - start > 1 {
+        let width: f32 = chain[start..]
+            .iter()
+            .map(|(label, _)| (label.chars().count() + sep.chars().count()) as f32 * char_w)
+            .sum();
+        if width <= max_width {
+            break;
+        }
+        start += 1;
+    }
+
+    let mut clicked = None;
+    if start > 0 {
+        ui.label(
+            egui::RichText::new(format!("…{sep}"))
+                .font(small.clone())
+                .color(theme.muted),
+        );
+    }
+    for (index, (label, path)) in chain.iter().enumerate().skip(start) {
+        if index > start {
+            ui.label(
+                egui::RichText::new(sep)
+                    .font(small.clone())
+                    .color(theme.muted),
+            );
+        }
+        let last = index + 1 == chain.len();
+        let color = if last { theme.fg } else { theme.muted };
+        let response = ui.add(
+            egui::Label::new(
+                egui::RichText::new(label.as_str())
+                    .font(small.clone())
+                    .color(color),
+            )
+            .sense(egui::Sense::click()),
+        );
+        if response.hovered() && !last {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if response.clicked() && !last {
+            clicked = Some(path.clone());
+        }
+    }
+    clicked
+}
+
 /// Keep the tail (the significant end of a path), prefix with an ellipsis.
 fn fit_head(text: &str, max_chars: usize) -> String {
     let count = text.chars().count();
@@ -560,6 +694,12 @@ pub struct Glyph {
     buffer: Buffer,
     editor: EditorState,
     highlight: HighlightHandle,
+    save_worker: SaveHandle,
+    /// Bumped on every edit; a background save only marks the buffer clean
+    /// if its revision still matches.
+    save_seq: u64,
+    dirty_at: Option<Instant>,
+    saved_at: Option<Instant>,
     last_edit: Option<Instant>,
     workspace_worker: WorkspaceWorker,
     workspace: Option<WorkspaceIndex>,
@@ -619,6 +759,10 @@ impl Glyph {
             buffer,
             editor: EditorState::default(),
             highlight: HighlightHandle::new(),
+            save_worker: SaveHandle::new(),
+            save_seq: 0,
+            dirty_at: None,
+            saved_at: None,
             last_edit: None,
             workspace_worker: WorkspaceWorker::new(),
             workspace: None,
@@ -717,16 +861,17 @@ impl Glyph {
     }
 
     fn open_file(&mut self, path: PathBuf) {
-        if self.buffer.dirty() {
-            if self.buffer.path() == Some(path.as_path()) {
-                return;
-            }
-            self.error = Some("Unsaved changes — save with Ctrl+S before switching files".into());
+        if self.buffer.path() == Some(path.as_path()) {
             return;
         }
+        // Autosave means never blocking a switch on "unsaved changes": flush
+        // the outgoing buffer, then swap. Nothing typed is ever discarded.
+        self.flush_save();
         match Buffer::open(&path) {
             Ok(buffer) => {
                 self.buffer = buffer;
+                self.save_seq += 1; // any in-flight save is now stale
+                self.dirty_at = None;
                 self.editor = EditorState::default();
                 self.highlight.spans = None;
                 self.last_edit = None;
@@ -739,8 +884,8 @@ impl Glyph {
         }
     }
 
-    /// Where file browsing starts: the workspace if set, else the current
-    /// file's folder, else home.
+    /// Where browsing starts: the workspace if set, else the current file's
+    /// folder, else home.
     fn browse_root(&self) -> PathBuf {
         self.workspace_root
             .as_ref()
@@ -752,69 +897,66 @@ impl Glyph {
                     .and_then(|p| p.parent().map(|d| d.to_path_buf()))
                     .filter(|d| d.is_dir())
             })
-            .or_else(|| dirs::home_dir())
+            .or_else(dirs::home_dir)
             .unwrap_or_else(|| PathBuf::from("."))
     }
 
-    fn open_browser(&mut self, workspace_mode: bool) {
+    /// The single Open overlay — files and folders in one box.
+    fn open_browser(&mut self) {
         let dir = self.browse_root();
         self.switcher.open = false;
         self.palette.open = false;
+        self.save_as.open = false;
         self.search.close_all();
         self.browser = BrowserState {
             open: true,
-            workspace_mode,
             dir,
-            entries: Vec::new(),
-            selected: 0,
-            filter: String::new(),
             focus: true,
+            ..Default::default()
         };
-        self.load_browser_entries();
+        self.reload_dir();
+        self.rebuild_view();
     }
 
-    fn load_browser_entries(&mut self) {
-        let mut dirs: Vec<BrowseEntry> = Vec::new();
-        let mut files: Vec<BrowseEntry> = Vec::new();
+    /// Read the current directory: `..`, home/drives pinned first, then
+    /// folders and files alphabetically. Runs on navigation only.
+    fn reload_dir(&mut self) {
+        let dir = self.browser.dir.clone();
+        let mut entries: Vec<BrowseEntry> = Vec::new();
 
-        // Quick jump home — always available (except when already there).
         if let Some(home) = dirs::home_dir() {
-            if home != self.browser.dir {
-                dirs.push(BrowseEntry {
-                    name: "~  (home)".into(),
+            if home != dir {
+                entries.push(BrowseEntry {
+                    name: "~  home".into(),
                     path: home,
                     is_dir: true,
                 });
             }
         }
 
-        // At a drive root (no parent): list all existing drive letters so
-        // other drives are reachable.
-        let at_root = self
-            .browser
-            .dir
-            .parent()
-            .is_none_or(|p| p == self.browser.dir);
+        let at_root = dir.parent().is_none_or(|p| p == dir);
         if at_root {
             for letter in b'C'..=b'Z' {
                 let drive = PathBuf::from(format!("{}:\\", letter as char));
                 if drive.is_dir() {
-                    dirs.push(BrowseEntry {
-                        name: format!("{} (drive)", drive.display()),
+                    entries.push(BrowseEntry {
+                        name: format!("{}:", letter as char),
                         path: drive,
                         is_dir: true,
                     });
                 }
             }
-        } else if let Some(parent) = self.browser.dir.parent().map(|p| p.to_path_buf()) {
-            dirs.push(BrowseEntry {
+        } else if let Some(parent) = dir.parent().map(Path::to_path_buf) {
+            entries.push(BrowseEntry {
                 name: "..".into(),
                 path: parent,
                 is_dir: true,
             });
         }
 
-        if let Ok(read) = std::fs::read_dir(&self.browser.dir) {
+        let mut dirs: Vec<BrowseEntry> = Vec::new();
+        let mut files: Vec<BrowseEntry> = Vec::new();
+        if let Ok(read) = std::fs::read_dir(&dir) {
             for entry in read.flatten() {
                 let path = entry.path();
                 let Ok(name) = entry.file_name().into_string() else {
@@ -829,74 +971,17 @@ impl Glyph {
                 }
             }
         }
-        dirs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-        files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-        // Keep home and ".." pinned above the sorted rest.
-        self.browser.entries = dirs;
-        self.browser.entries.append(&mut files);
+        let by_name =
+            |a: &BrowseEntry, b: &BrowseEntry| a.name.to_lowercase().cmp(&b.name.to_lowercase());
+        dirs.sort_by(by_name);
+        files.sort_by(by_name);
+        entries.append(&mut dirs);
+        entries.append(&mut files);
+
+        self.browser.entries = entries;
+        self.browser.view_key = None;
+        self.browser.go_target = None;
         self.browser.selected = 0;
-    }
-
-    /// The visible (filter-applied) browser rows, owned. When the filter
-    /// itself names an existing directory (absolute path or `~`-anchored),
-    /// a synthetic "go to" row is offered first.
-    ///
-    /// Presentation rules:
-    /// - Workspace mode lists only folders — files are unpickable noise there.
-    /// - Dot-entries (`.cargo`, `.gitignore`, …) stay hidden for an empty
-    ///   filter, and appear once you start typing, so configs stay reachable.
-    fn browser_entries(&self) -> Vec<BrowseEntry> {
-        let filter = self.browser.filter.to_lowercase();
-        let filtering = !filter.is_empty();
-        let mut out: Vec<BrowseEntry> = self
-            .browser
-            .entries
-            .iter()
-            .filter(|entry| {
-                if self.browser.workspace_mode && !entry.is_dir {
-                    return false;
-                }
-                // ".." is handled separately below: it must stay visible
-                // under any filter, without stealing the top selection.
-                if entry.name == ".." {
-                    return false;
-                }
-                let is_hidden = entry.name.starts_with('.');
-                if is_hidden && !filtering {
-                    return false;
-                }
-                !filtering || entry.name.to_lowercase().contains(&filter)
-            })
-            .cloned()
-            .collect();
-
-        // The way back out: pinned first normally, pushed to the end while
-        // filtering so Enter picks the actual match.
-        if let Some(parent) = self
-            .browser
-            .entries
-            .iter()
-            .find(|entry| entry.name == "..")
-            .cloned()
-        {
-            if filtering {
-                out.push(parent);
-            } else {
-                out.insert(0, parent);
-            }
-        }
-
-        if let Some(target) = self.browser_path_target() {
-            out.insert(
-                0,
-                BrowseEntry {
-                    name: format!("go to  {}", target.display()),
-                    path: target,
-                    is_dir: true,
-                },
-            );
-        }
-        out
     }
 
     /// An existing directory spelled out in the filter (`C:\…`, `~\…`, `~`).
@@ -918,21 +1003,141 @@ impl Glyph {
             as_path
         };
         let target = target.canonicalize().unwrap_or(target);
-        if target.is_dir() {
-            Some(target)
-        } else {
-            None
-        }
+        target.is_dir().then_some(target)
     }
 
-    /// Browser navigation. Returns Some((path, as_workspace)) when a choice
-    /// was made.
-    fn update_browser(&mut self, ui: &mut egui::Ui) -> Option<(PathBuf, bool)> {
-        if !self.browser.open {
-            return None;
+    /// Recompute the filtered view and the typed-path row. Cached: a frame
+    /// with an unchanged directory and filter does no filesystem work.
+    fn rebuild_view(&mut self) {
+        let key = (self.browser.dir.clone(), self.browser.filter.clone());
+        if self.browser.view_key.as_ref() == Some(&key) {
+            return;
         }
-        let entries: Vec<BrowseEntry> = self.browser_entries();
-        let count = entries.len();
+        let raw = self.browser.filter.trim().to_string();
+        let filtering = !raw.is_empty();
+
+        let mut view: Vec<usize> = Vec::new();
+        let mut parent = None;
+        for (index, entry) in self.browser.entries.iter().enumerate() {
+            if entry.name == ".." {
+                parent = Some(index);
+                continue;
+            }
+            if !filtering {
+                // Dot entries stay out of the way until you look for them.
+                if entry.name.starts_with('.') {
+                    continue;
+                }
+                view.push(index);
+            } else if glyph_core::workspace::fuzzy_score(&entry.name, &raw).is_some() {
+                view.push(index);
+            }
+        }
+
+        if filtering {
+            let score = |index: usize| {
+                glyph_core::workspace::fuzzy_score(&self.browser.entries[index].name, &raw)
+                    .unwrap_or(i64::MIN)
+            };
+            view.sort_by(|&a, &b| {
+                score(b).cmp(&score(a)).then_with(|| {
+                    self.browser.entries[a]
+                        .name
+                        .cmp(&self.browser.entries[b].name)
+                })
+            });
+            // When filtering, the way out sits at the end so Enter picks
+            // the actual match.
+            if let Some(index) = parent {
+                view.push(index);
+            }
+        } else if let Some(index) = parent {
+            view.insert(0, index);
+        }
+
+        self.browser.view = view;
+        self.browser.go_target = self.browser_path_target();
+        self.browser.view_key = Some(key);
+    }
+
+    fn browser_row_count(&self) -> usize {
+        self.browser.view.len() + usize::from(self.browser.go_target.is_some())
+    }
+
+    fn browser_entry_at(&self, row: usize) -> Option<&BrowseEntry> {
+        let offset = usize::from(self.browser.go_target.is_some());
+        let entry = self.browser.view.get(row.checked_sub(offset)?)?;
+        self.browser.entries.get(*entry)
+    }
+
+    fn browser_row(&self, row: usize) -> Option<BrowseRow> {
+        if self.browser.go_target.is_some() && row == 0 {
+            return self.browser.go_target.clone().map(BrowseRow::GoTo);
+        }
+        let entry = self.browser_entry_at(row)?;
+        Some(if entry.is_dir {
+            BrowseRow::Dir(entry.path.clone())
+        } else {
+            BrowseRow::File(entry.path.clone())
+        })
+    }
+
+    fn browser_enter_dir(&mut self, dir: PathBuf) {
+        if dir == self.browser.dir {
+            // Typing the folder you're already in is a no-op navigation;
+            // clear the filter so the list is usable again.
+            if !self.browser.filter.is_empty() {
+                self.browser.filter.clear();
+                self.browser.selected = 0;
+                self.rebuild_view();
+            }
+            return;
+        }
+        self.browser.dir = dir;
+        self.browser.filter.clear();
+        self.browser.focus = true;
+        self.reload_dir();
+        self.rebuild_view();
+    }
+
+    /// One level up, landing the selection on the folder we came from.
+    fn browser_go_up(&mut self) -> bool {
+        let Some(parent) = self.browser.dir.parent().map(Path::to_path_buf) else {
+            return false;
+        };
+        if parent == self.browser.dir {
+            return false;
+        }
+        let came_from = self
+            .browser
+            .dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned());
+        self.browser.dir = parent;
+        self.browser.filter.clear();
+        self.browser.focus = true;
+        self.reload_dir();
+        self.rebuild_view();
+        if let Some(name) = came_from {
+            if let Some(entry) = self.browser.entries.iter().position(|e| e.name == name) {
+                if let Some(row) = self.browser.view.iter().position(|&i| i == entry) {
+                    self.browser.selected = row + usize::from(self.browser.go_target.is_some());
+                }
+            }
+        }
+        self.browser.scroll_to_selected = true;
+        true
+    }
+
+    /// Browser key handling. Navigation is deliberately independent of the
+    /// filter field: with an empty filter the arrows behave like a file
+    /// manager (`←` up, `→` in), so the footer can promise what happens.
+    fn update_browser(&mut self, ui: &mut egui::Ui) {
+        if !self.browser.open {
+            return;
+        }
+        self.rebuild_view();
+        let count = self.browser_row_count();
         self.browser.selected = if count == 0 {
             0
         } else {
@@ -941,76 +1146,76 @@ impl Glyph {
 
         if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             self.browser.open = false;
-            return None;
+            return;
         }
+
         let down = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown));
         let up = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp));
-        let right = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight));
-        let left = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft));
-        let enter = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
-        let ctrl_enter = ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Enter));
-        let back = ui.input(|i| i.key_pressed(Key::Backspace));
-
         if down && count > 0 {
             self.browser.selected = (self.browser.selected + 1) % count;
+            self.browser.scroll_to_selected = true;
         }
         if up && count > 0 {
             self.browser.selected = (self.browser.selected + count - 1) % count;
+            self.browser.scroll_to_selected = true;
         }
 
-        // ← goes up a level, like a file manager. Backspace too, but only
-        // when the filter is empty (otherwise it's text editing).
-        if left || (back && self.browser.filter.is_empty()) {
-            if let Some(parent) = self.browser.dir.parent().map(|p| p.to_path_buf()) {
-                if parent != self.browser.dir {
-                    self.browser.dir = parent;
-                    self.browser.filter.clear();
-                    self.load_browser_entries();
-                }
+        let mods = ui.input(|i| i.modifiers);
+        let bare = !(mods.ctrl || mods.alt || mods.shift || mods.command || mods.mac_cmd);
+        let alt_up = mods.alt && ui.input(|i| i.key_pressed(Key::ArrowUp));
+        let alt_left = mods.alt && ui.input(|i| i.key_pressed(Key::ArrowLeft));
+        let left = bare && ui.input(|i| i.key_pressed(Key::ArrowLeft));
+        let backspace_up =
+            bare && self.browser.filter.is_empty() && ui.input(|i| i.key_pressed(Key::Backspace));
+        if alt_up || alt_left || backspace_up || (left && self.browser.filter.is_empty()) {
+            if alt_left {
+                ui.input_mut(|i| {
+                    i.consume_key(
+                        Modifiers {
+                            alt: true,
+                            ..Modifiers::NONE
+                        },
+                        Key::ArrowLeft,
+                    )
+                });
             }
-            return None;
+            self.browser_go_up();
+            return;
         }
 
-        let chosen = entries.get(self.browser.selected).cloned();
-        let Some(chosen) = chosen else {
-            return None;
-        };
-
-        // → always steps into a directory.
-        if right && chosen.is_dir {
-            self.browser.dir = chosen.path.clone();
-            self.browser.filter.clear();
-            self.load_browser_entries();
-            return None;
+        // → steps into the selected folder while the filter is empty; with
+        // text in the field it stays a text caret key.
+        let right = bare && ui.input(|i| i.key_pressed(Key::ArrowRight));
+        if right && self.browser.filter.is_empty() {
+            if let Some(BrowseRow::Dir(path)) = self.browser_row(self.browser.selected) {
+                self.browser_enter_dir(path);
+            }
+            return;
         }
 
-        if enter {
-            if self.browser.workspace_mode && chosen.is_dir && chosen.name != ".." {
-                let dir = chosen.path.clone();
-                self.browser.open = false;
-                self.set_workspace(dir);
-                self.open_switcher();
-                return None;
-            }
-            if chosen.is_dir {
-                self.browser.dir = chosen.path.clone();
-                self.browser.filter.clear();
-                self.load_browser_entries();
-                return None;
-            }
-            let path = chosen.path.clone();
+        if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Enter)) {
+            let target = match self.browser_row(self.browser.selected) {
+                Some(BrowseRow::Dir(path)) | Some(BrowseRow::GoTo(path)) => path,
+                _ => self.browser.dir.clone(),
+            };
             self.browser.open = false;
-            return Some((path, false));
-        }
-
-        // Ctrl+Enter: accept the *current* directory as the workspace.
-        if ctrl_enter && self.browser.workspace_mode {
-            let dir = self.browser.dir.clone();
-            self.browser.open = false;
-            self.set_workspace(dir);
+            self.set_workspace(target);
             self.open_switcher();
+            return;
         }
-        None
+
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+            match self.browser_row(self.browser.selected) {
+                Some(BrowseRow::GoTo(path)) | Some(BrowseRow::Dir(path)) => {
+                    self.browser_enter_dir(path)
+                }
+                Some(BrowseRow::File(path)) => {
+                    self.browser.open = false;
+                    self.open_file(path);
+                }
+                None => {}
+            }
+        }
     }
 
     #[allow(deprecated)]
@@ -1018,96 +1223,190 @@ impl Glyph {
         if !self.browser.open {
             return;
         }
-        let entries: Vec<BrowseEntry> = self.browser_entries();
-        self.browser.selected = if entries.is_empty() {
+        self.rebuild_view();
+        let count = self.browser_row_count();
+        self.browser.selected = if count == 0 {
             0
         } else {
-            self.browser.selected.min(entries.len() - 1)
+            self.browser.selected.min(count - 1)
         };
+
         let focus = self.browser.focus;
         self.browser.focus = false;
-        let title = if self.browser.workspace_mode {
-            "Open workspace"
-        } else {
-            "Open file"
-        };
-        let dir_display = clean_path_display(&self.browser.dir);
-        let mut clicked: Option<usize> = None;
 
-        let frame = self.theme.modal_frame();
+        let mut clicked: Option<usize> = None;
+        let mut nav: Option<PathBuf> = None;
+        let mut as_workspace: Option<PathBuf> = None;
+        let mut filter_changed = false;
+
+        let theme = self.theme.clone();
+        let browser = &mut self.browser;
+        let go = browser.go_target.clone();
+        let has_go = go.is_some();
+        let total = browser.view.len() + usize::from(has_go);
+        let accent_soft = row_accent(&theme);
+        let small = egui::FontId::monospace(12.0);
+
+        let frame = theme.modal_frame();
         centered_modal("glyph-browser", 1.0)
-            .backdrop_color(faded_backdrop(&self.theme, 150.0, 1.0))
+            .backdrop_color(faded_backdrop(&theme, 150.0, 1.0))
             .frame(frame)
             .show(ctx, |ui| {
-                ui.set_width(620.0);
-                ui.label(egui::RichText::new(title).small().color(self.theme.muted));
-                ui.add_space(2.0);
-                ui.label(
-                    egui::RichText::new(&dir_display)
-                        .small()
-                        .color(self.theme.muted),
+                ui.set_width(640.0);
+
+                // Breadcrumbs: every ancestor is one click away.
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    let action_w = ui
+                        .fonts_mut(|f| {
+                            f.layout_no_wrap(
+                                "set as workspace".to_string(),
+                                small.clone(),
+                                theme.muted,
+                            )
+                        })
+                        .size()
+                        .x;
+                    if let Some(target) = breadcrumb(
+                        ui,
+                        &theme,
+                        &browser.dir,
+                        ui.available_width() - action_w - 24.0,
+                    ) {
+                        nav = Some(target);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let response = ui.add(
+                            egui::Label::new(
+                                egui::RichText::new("set as workspace")
+                                    .font(small.clone())
+                                    .color(theme.muted),
+                            )
+                            .sense(egui::Sense::click()),
+                        );
+                        if response.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if response.clicked() {
+                            as_workspace = Some(browser.dir.clone());
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+
+                let response = ui.add(
+                    TextEdit::singleline(&mut browser.filter)
+                        .id(egui::Id::new("glyph-browser-filter"))
+                        .font(theme.font_id())
+                        .hint_text("Filter this folder, or type a path…")
+                        .desired_width(f32::INFINITY),
                 );
-                ui.add_space(8.0);
-                Self::labeled_input(
-                    ui,
-                    &self.theme,
-                    "glyph-browser-filter",
-                    &mut self.browser.filter,
-                    "Filter…",
-                    focus,
-                );
-                ui.add_space(8.0);
-                if entries.is_empty() {
-                    ui.label(egui::RichText::new("Empty").color(self.theme.muted));
-                } else {
-                    egui::ScrollArea::vertical()
-                        .max_height(420.0)
-                        .show(ui, |ui| {
-                            for (index, entry) in entries.iter().enumerate() {
-                                let selected = index == self.browser.selected;
-                                let mut name = entry.name.clone();
-                                if entry.is_dir {
-                                    name.push('/');
-                                }
-                                let color = if entry.is_dir {
-                                    self.theme.fg
-                                } else {
-                                    self.theme.muted
-                                };
-                                let response = ui.selectable_label(
-                                    selected,
-                                    egui::RichText::new(name)
-                                        .font(self.theme.font_id())
-                                        .color(if selected { self.theme.accent } else { color }),
-                                );
-                                if response.clicked() {
-                                    clicked = Some(index);
-                                }
-                            }
-                        });
+                if focus {
+                    response.request_focus();
+                }
+                if response.changed() {
+                    filter_changed = true;
+                    browser.selected = 0;
+                    browser.scroll_to_selected = true;
                 }
                 ui.add_space(8.0);
-                let footer = if self.browser.workspace_mode {
-                    "↑↓ select   → enter dir   ← up   ↵ open/set   ⌃↵ set this dir   esc close"
+
+                if total == 0 {
+                    ui.label(
+                        egui::RichText::new("Empty folder")
+                            .small()
+                            .color(theme.muted),
+                    );
                 } else {
-                    "↑↓ select   → enter dir   ← up   ↵ open    esc close"
-                };
-                ui.label(egui::RichText::new(footer).small().color(self.theme.muted));
+                    egui::ScrollArea::vertical().max_height(430.0).show_rows(
+                        ui,
+                        26.0,
+                        total,
+                        |ui, range| {
+                            for row in range {
+                                let selected = row == browser.selected;
+                                let job = if has_go && row == 0 {
+                                    let target = go.as_ref().expect("go target");
+                                    let mut job = egui::text::LayoutJob::default();
+                                    job.append(
+                                        "go to  ",
+                                        0.0,
+                                        egui::text::TextFormat::simple(
+                                            theme.font_id(),
+                                            theme.accent,
+                                        ),
+                                    );
+                                    job.append(
+                                        &clean_path_display(target),
+                                        0.0,
+                                        egui::text::TextFormat::simple(theme.font_id(), theme.fg),
+                                    );
+                                    job
+                                } else {
+                                    let index = row - usize::from(has_go);
+                                    let Some(entry) = browser
+                                        .view
+                                        .get(index)
+                                        .and_then(|&i| browser.entries.get(i))
+                                    else {
+                                        continue;
+                                    };
+                                    let mut name = entry.name.clone();
+                                    if entry.is_dir && entry.name != ".." {
+                                        name.push('/');
+                                    }
+                                    let color = if entry.is_dir { theme.fg } else { theme.muted };
+                                    let mut job = egui::text::LayoutJob::default();
+                                    job.append(
+                                        &name,
+                                        0.0,
+                                        egui::text::TextFormat::simple(theme.font_id(), color),
+                                    );
+                                    job
+                                };
+                                let response = browser_row(ui, job, selected, accent_soft);
+                                if selected && browser.scroll_to_selected {
+                                    response.scroll_to_me(Some(egui::Align::Center));
+                                }
+                                if response.clicked() {
+                                    clicked = Some(row);
+                                }
+                            }
+                        },
+                    );
+                    browser.scroll_to_selected = false;
+                }
+
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("↵ open   ← up   → in   Ctrl+↵ workspace   esc close")
+                        .small()
+                        .color(theme.muted),
+                );
             });
 
-        if let Some(index) = clicked {
-            // Click = same as Enter on that row.
-            self.browser.selected = index;
-            let chosen = self.browser_entries().get(index).cloned();
-            if let Some(entry) = chosen {
-                if entry.is_dir {
-                    self.browser.dir = entry.path;
-                    self.load_browser_entries();
-                } else {
-                    let path = entry.path;
+        if filter_changed {
+            self.rebuild_view();
+        }
+        if let Some(target) = nav {
+            self.browser_enter_dir(target);
+        }
+        if let Some(target) = as_workspace {
+            self.browser.open = false;
+            self.set_workspace(target);
+            self.open_switcher();
+        }
+        if let Some(row) = clicked {
+            self.browser.selected = row;
+            match self.browser_row(row) {
+                Some(BrowseRow::GoTo(path)) | Some(BrowseRow::Dir(path)) => {
+                    self.browser_enter_dir(path)
+                }
+                Some(BrowseRow::File(path)) => {
                     self.browser.open = false;
                     self.open_file(path);
                 }
+                None => {}
             }
         }
     }
@@ -2094,38 +2393,131 @@ impl Glyph {
         chosen
     }
 
-    fn save(&mut self) {
-        let Some(path) = self.buffer.path().map(|p| p.to_path_buf()) else {
-            self.open_save_as();
+    /// Write now (Ctrl+S, buffer switch, quit). Every write goes through the
+    /// one worker queue: the older snapshot is guaranteed to land before this
+    /// one, so an explicit flush can never be overwritten by a stale autosave.
+    fn flush_save(&mut self) {
+        if !self.buffer.dirty() {
+            return;
+        }
+        let Some(path) = self.ensure_save_path() else {
             return;
         };
-        self.save_to(path);
+        self.save_seq += 1;
+        let rev = self.save_seq;
+        self.save_worker
+            .save(path, self.buffer.rope_snapshot(), rev);
+        if let Some((path, result)) = self.save_worker.wait_for(rev) {
+            self.finish_save(path, result);
+        }
+    }
+
+    /// Debounced background save. The rope snapshot is O(1); the disk write
+    /// happens off the UI thread.
+    fn autosave(&mut self) {
+        if !self.buffer.dirty() {
+            return;
+        }
+        let Some(path) = self.ensure_save_path() else {
+            return;
+        };
+        self.save_worker
+            .save(path, self.buffer.rope_snapshot(), self.save_seq);
+    }
+
+    /// The file's path — or a fresh draft for an untitled buffer, so even an
+    /// unnamed scratch buffer is never lost.
+    fn ensure_save_path(&mut self) -> Option<PathBuf> {
+        if let Some(path) = self.buffer.path() {
+            return Some(path.to_path_buf());
+        }
+        let path = self.draft_path()?;
+        self.buffer.set_path(Some(path.clone()));
+        self.request_highlight(true);
+        save_session(self);
+        Some(path)
+    }
+
+    fn drafts_dir(&self) -> Option<PathBuf> {
+        let base = self
+            .settings_dir
+            .clone()
+            .or_else(|| dirs::config_dir().map(|d| d.join("glyph")))?;
+        Some(base.join("drafts"))
+    }
+
+    fn draft_path(&self) -> Option<PathBuf> {
+        let dir = self.drafts_dir()?;
+        std::fs::create_dir_all(&dir).ok()?;
+        for n in 1..10_000 {
+            let name = if n == 1 {
+                "untitled.txt".to_string()
+            } else {
+                format!("untitled-{n}.txt")
+            };
+            let path = dir.join(name);
+            if !path.exists() {
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    fn is_draft(&self, path: &Path) -> bool {
+        self.drafts_dir().is_some_and(|dir| path.starts_with(dir))
+    }
+
+    fn quit(&mut self, ctx: &egui::Context) {
+        self.flush_save();
+        save_session(self);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     fn open_save_as(&mut self) {
         self.switcher.open = false;
         self.palette.open = false;
+        self.browser.open = false;
         self.search.close_all();
         let dir = self.browse_root();
+        let name = self
+            .buffer
+            .path()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "untitled.txt".to_string());
         self.save_as = SaveAsState {
             open: true,
-            path: dir.join("untitled.txt").to_string_lossy().into_owned(),
+            path: dir.join(name).to_string_lossy().into_owned(),
             focus: true,
         };
     }
 
     fn save_to(&mut self, path: PathBuf) {
-        match fs::save_atomic(&path, &self.buffer.text()) {
+        self.save_seq += 1;
+        let rev = self.save_seq;
+        self.save_worker
+            .save(path, self.buffer.rope_snapshot(), rev);
+        if let Some((path, result)) = self.save_worker.wait_for(rev) {
+            self.finish_save(path, result);
+        }
+    }
+
+    /// Apply a completed write: path, clean state, recents, session.
+    fn finish_save(&mut self, path: PathBuf, result: std::io::Result<()>) {
+        match result {
             Ok(()) => {
                 self.buffer.set_path(Some(path.clone()));
                 self.buffer.set_clean();
                 self.error = None;
-                self.record_open(&path);
+                self.saved_at = Some(Instant::now());
+                if !self.is_draft(&path) {
+                    self.record_open(&path);
+                }
                 self.request_highlight(true);
                 save_session(self);
             }
             Err(e) => {
-                self.error = Some(format!("couldn't save: {e}"));
+                self.error = Some(format!("couldn't save {}: {e}", clean_path_display(&path)));
             }
         }
     }
@@ -2222,6 +2614,28 @@ impl Glyph {
         None
     }
 
+    /// Borderless windows have no title bar; this invisible strip is the
+    /// grab handle (and double-click maximises). Nine pixels of calm.
+    fn drag_strip(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("glyph-drag")
+            .exact_size(9.0)
+            .frame(egui::Frame::NONE.fill(self.theme.bg))
+            .show(ui, |ui| {
+                let response = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 9.0),
+                    egui::Sense::click_and_drag(),
+                );
+                if response.1.dragged() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                if response.1.double_clicked() {
+                    let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                }
+            });
+    }
+
     fn status_strip(&self, ui: &mut egui::Ui) {
         let (line, col) = self.buffer.line_col(self.editor.cursor.head);
         egui::Panel::bottom("status")
@@ -2246,6 +2660,9 @@ impl Glyph {
                     }
                     if self.buffer.dirty() {
                         ui.label(egui::RichText::new("●").small().color(self.theme.accent));
+                    } else if self.saved_at.is_some_and(|t| t.elapsed() < SAVED_FLASH) {
+                        ui.label(egui::RichText::new("saved").small().color(self.theme.muted));
+                        ui.ctx().request_repaint_after(Duration::from_millis(200));
                     }
                     ui.label(muted(format!("Ln {}, Col {}", line + 1, col + 1)));
                     ui.label(muted(format!("{} lines", self.buffer.line_count())));
@@ -2322,10 +2739,13 @@ impl Glyph {
         self.browser.dir.display().to_string()
     }
 
-    pub(crate) fn browser_visible_names(&self) -> Vec<String> {
-        self.browser_entries()
-            .into_iter()
-            .map(|entry| entry.name)
+    pub(crate) fn browser_visible_names(&mut self) -> Vec<String> {
+        self.rebuild_view();
+        self.browser
+            .view
+            .iter()
+            .filter_map(|&i| self.browser.entries.get(i))
+            .map(|entry| entry.name.clone())
             .collect()
     }
 
@@ -2340,6 +2760,7 @@ impl Glyph {
     pub(crate) fn set_browser_filter(&mut self, filter: &str) {
         self.browser.filter = filter.to_string();
         self.browser.selected = 0;
+        self.rebuild_view();
     }
 
     pub(crate) fn run_reveal_command(&mut self) {
@@ -2415,6 +2836,14 @@ impl Glyph {
     pub(crate) fn current_path(&self) -> Option<PathBuf> {
         self.buffer.path().map(Path::to_path_buf)
     }
+
+    pub(crate) fn buffer_dirty(&self) -> bool {
+        self.buffer.dirty()
+    }
+
+    pub(crate) fn open_file_for_test(&mut self, path: PathBuf) {
+        self.open_file(path);
+    }
 }
 
 impl eframe::App for Glyph {
@@ -2482,15 +2911,21 @@ impl eframe::App for Glyph {
                 self.search.open_goto();
             }
         }
-        if ui.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(Key::O)) {
-            self.open_browser(true);
+        // Open is one overlay for files *and* folders. Ctrl+Shift+O stays as
+        // an alias: same menu, no second concept to learn.
+        let open_pressed = ui.input_mut(|i| i.consume_key(shift_ctrl, Key::O))
+            || ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::O));
+        if open_pressed {
+            self.open_browser();
         }
         // App-level shortcuts (the editor ignores them via the ctrl guard).
-        if ui.input(|i| i.modifiers.ctrl && i.key_pressed(Key::S)) {
-            self.save();
+        if ui.input_mut(|i| i.consume_key(shift_ctrl, Key::S)) {
+            self.open_save_as();
+        } else if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::S)) {
+            self.flush_save();
         }
-        if ui.input(|i| i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(Key::O)) {
-            self.open_browser(false);
+        if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Q)) {
+            self.quit(ui.ctx());
         }
         if !self.switcher.open
             && !self.search.any_open()
@@ -2550,16 +2985,11 @@ impl eframe::App for Glyph {
             self.switcher.open = false;
             self.open_file(path);
         }
-        if let Some((path, workspace)) = self.update_browser(ui) {
-            if workspace {
-                self.set_workspace(path);
-                self.open_switcher();
-            } else {
-                self.open_file(path);
-            }
-        }
+        self.update_browser(ui);
         self.update_save_as(ui);
 
+        // Borderless window: a whisper-thin strip at the top drags it.
+        self.drag_strip(ui);
         self.status_strip(ui);
         let overlay_open = self.switcher.open
             || self.palette.open
@@ -2585,8 +3015,38 @@ impl eframe::App for Glyph {
 
         if !interaction.edits.is_empty() {
             self.last_edit = Some(Instant::now());
+            self.dirty_at = Some(Instant::now());
+            self.save_seq += 1;
             self.highlight.invalidate();
             self.find_cache = None; // the text changed; matches move
+        }
+
+        // Autosave: half a second after typing pauses, hand the worker a rope
+        // snapshot. Writes never block a frame.
+        if self.buffer.dirty() {
+            self.dirty_at.get_or_insert_with(Instant::now);
+            if self
+                .dirty_at
+                .is_some_and(|t| t.elapsed() >= AUTOSAVE_DEBOUNCE)
+            {
+                self.dirty_at = None;
+                self.autosave();
+            }
+        } else {
+            self.dirty_at = None;
+        }
+        for (rev, path, result) in self.save_worker.poll() {
+            match result {
+                Ok(()) if rev == self.save_seq && self.buffer.path() == Some(path.as_path()) => {
+                    self.buffer.set_clean();
+                    self.saved_at = Some(Instant::now());
+                    save_session(self);
+                }
+                Ok(()) => {}
+                Err(e) => {
+                    self.error = Some(format!("couldn't save {}: {e}", clean_path_display(&path)));
+                }
+            }
         }
 
         // Debounced rehighlight after typing pauses.
@@ -2596,7 +3056,6 @@ impl eframe::App for Glyph {
         {
             self.last_edit = None;
             self.request_highlight(false);
-            save_session(self); // caret may have moved while typing
         }
 
         // Fresh spans from the worker?
@@ -2612,6 +3071,11 @@ impl eframe::App for Glyph {
         self.show_palette(ui.ctx());
         self.show_browser(ui.ctx());
         self.show_save_as(ui.ctx());
+
+        // Alt+F4 / taskbar close: never lose the last keystrokes.
+        if ui.ctx().input(|i| i.viewport().close_requested()) {
+            self.flush_save();
+        }
 
         // Errors float bottom-right, quiet.
         if let Some(err) = &self.error {

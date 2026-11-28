@@ -10,8 +10,8 @@ from pathlib import Path
 
 NEEDLES = {
     "browser footer": "\u2190 up",
-    "dir hint": "enter dir",
-    "filter hint": "Filter\u2026",
+    "browser filter": "Filter this folder, or type a path",
+    "workspace action": "set as workspace",
     "switcher title": "Find a file",
 }
 

@@ -1621,6 +1621,7 @@ dependencies = [
  "glyph-core",
  "image",
  "rfd",
+ "ropey",
  "serde",
  "serde_json",
  "tempfile",

@@ -6,6 +6,7 @@ mod app;
 mod autotest;
 mod editor;
 mod highlight_worker;
+mod save_worker;
 mod theme;
 mod workspace_worker;
 
@@ -30,6 +31,9 @@ fn main() -> eframe::Result<()> {
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_inner_size([1100.0, 750.0])
         .with_min_inner_size([480.0, 320.0])
+        // No title bar: the editor is the window. A 9px strip at the top
+        // drags it; double-click maximises; Ctrl+Q quits.
+        .with_decorations(false)
         .with_title("glyph");
     if let Some(icon) = load_icon() {
         viewport = viewport.with_icon(icon);

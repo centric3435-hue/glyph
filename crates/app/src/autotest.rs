@@ -1037,7 +1037,7 @@ fn browser_overlay_opens_files_without_native_dialog() {
         h.event(eframe::egui::Event::Text(c.to_string()));
         h.step();
     }
-    key(&h, eframe::egui::Key::ArrowRight, false, false);
+    key(&h, eframe::egui::Key::Enter, false, false);
     frames(&mut h, 2);
     for c in "inner".chars() {
         h.event(eframe::egui::Event::Text(c.to_string()));
@@ -1076,13 +1076,13 @@ fn browser_workspace_mode_sets_workspace() {
         h.event(eframe::egui::Event::Text(c.to_string()));
         h.step();
     }
-    key(&h, eframe::egui::Key::ArrowRight, false, false);
+    key(&h, eframe::egui::Key::Enter, false, false);
     frames(&mut h, 2);
     h.state_mut().set_browser_filter("project");
     frames(&mut h, 2);
-    // Enter on the highlighted directory sets it as the workspace.
-    key(&h, eframe::egui::Key::Enter, false, false);
-    frames(&mut h, 3);
+    // Ctrl+Enter turns the highlighted folder into the workspace.
+    key(&h, eframe::egui::Key::Enter, true, false);
+    settle(&mut h, 250);
 
     assert!(h.state().workspace_ready(), "workspace set from browser");
     assert!(
@@ -1109,11 +1109,11 @@ fn save_as_overlay_writes_the_typed_path() {
 
     type_text(&h, "hello glyph");
     h.step();
-    key(&h, eframe::egui::Key::S, true, false);
+    key(&h, eframe::egui::Key::S, true, true);
     frames(&mut h, 2);
     assert!(
         h.state().save_as_open(),
-        "untitled save opens the path overlay"
+        "Ctrl+Shift+S opens the path overlay"
     );
 
     // Prefill points at the browse root; replace with an explicit path.
@@ -1160,7 +1160,7 @@ fn browser_accepts_typed_paths() {
     h.state_mut()
         .set_browser_filter(&root.path().to_string_lossy());
     frames(&mut h, 2);
-    key(&h, eframe::egui::Key::Enter, false, false);
+    key(&h, eframe::egui::Key::Enter, true, false);
     frames(&mut h, 3);
     assert!(
         h.state().workspace_ready(),
@@ -1215,10 +1215,111 @@ fn browser_typed_path_navigates_in_file_mode() {
     );
 }
 
+// ---- Autosave: no manual saving, nothing lost --------------------------------
+
+#[test]
+fn autosave_writes_after_typing_pauses() {
+    let sample = sample_py();
+    let (mut h, _config) = harness_with_fresh_config(&sample, "autosave");
+    let path = h.state().current_path().unwrap();
+    let before = std::fs::read_to_string(&path).unwrap();
+
+    type_text(&h, "AUTO");
+    settle(&mut h, 900); // past the autosave debounce + worker round trip
+
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert_ne!(after, before, "file on disk changed without Ctrl+S");
+    assert!(
+        after.contains("AUTO"),
+        "typed text reached the disk: {after:?}"
+    );
+    assert!(
+        !h.state().buffer_dirty(),
+        "the buffer is clean once the worker confirms the write"
+    );
+    save_png(&mut h, "autosave");
+}
+
+#[test]
+fn untitled_buffers_autosave_into_the_drafts_folder() {
+    let dir = std::env::temp_dir().join("glyph-autotest");
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = dir.join("drafts-config");
+    let _ = std::fs::remove_dir_all(&config);
+    std::fs::create_dir_all(&config).unwrap();
+
+    let mut h = Harness::builder()
+        .with_size(eframe::egui::vec2(900.0, 600.0))
+        .build_eframe(|cc| Glyph::new_with_config(cc, None, Some(config.clone())));
+    h.set_pixels_per_point(1.0);
+    settle(&mut h, 100);
+
+    type_text(&h, "scratch idea");
+    settle(&mut h, 900);
+
+    let drafts = config.join("drafts");
+    let files: Vec<_> = std::fs::read_dir(&drafts)
+        .expect("drafts folder exists")
+        .filter_map(Result::ok)
+        .collect();
+    assert_eq!(files.len(), 1, "one draft for the one untitled buffer");
+    let content = std::fs::read_to_string(files[0].path()).unwrap();
+    assert_eq!(
+        content, "scratch idea",
+        "draft holds exactly what was typed"
+    );
+    let drafted = h.state().current_path().unwrap();
+    assert_eq!(
+        drafted.parent().and_then(|p| p.file_name()),
+        Some(std::ffi::OsStr::new("drafts")),
+        "the buffer points at its draft: {}",
+        drafted.display()
+    );
+}
+
+#[test]
+fn switching_files_flushes_the_outgoing_buffer() {
+    let sample = sample_py();
+    let (mut h, _config) = harness_with_fresh_config(&sample, "flush_switch");
+    let first = h.state().current_path().unwrap();
+
+    type_text(&h, "FLUSH");
+    h.step(); // no pause: switch immediately, autosave never fires
+
+    let other = first.with_file_name("flush_switch_other.py");
+    std::fs::write(&other, "other = 1\n").unwrap();
+    h.state_mut().open_file_for_test(other.clone());
+
+    let saved = std::fs::read_to_string(&first).unwrap();
+    assert!(saved.contains("FLUSH"), "outgoing buffer was flushed");
+    assert_eq!(
+        h.state().current_path().unwrap().canonicalize().unwrap(),
+        other.canonicalize().unwrap()
+    );
+}
+
+#[test]
+fn ctrl_q_flushes_the_buffer() {
+    let sample = sample_py();
+    let (mut h, _config) = harness_with_fresh_config(&sample, "quit_flush");
+    let path = h.state().current_path().unwrap();
+
+    type_text(&h, "BYE");
+    h.step();
+    key(&h, eframe::egui::Key::Q, true, false);
+    frames(&mut h, 2);
+
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        saved.contains("BYE"),
+        "Ctrl+Q saved before closing: {saved:?}"
+    );
+}
+
 // ---- Browser listing hygiene -------------------------------------------------
 
 #[test]
-fn browser_hides_dot_entries_and_lists_only_folders_for_workspaces() {
+fn browser_hides_dot_entries_and_one_menu_lists_everything() {
     let sample = sample_py();
     let (mut h, _config) = harness_with_fresh_config(&sample, "browser_hygiene");
 
@@ -1239,7 +1340,7 @@ fn browser_hides_dot_entries_and_lists_only_folders_for_workspaces() {
     // File mode (Ctrl+O): dot entries hidden, regular entries shown.
     key(&h, eframe::egui::Key::O, true, false);
     frames(&mut h, 2);
-    let names = h.state().browser_visible_names();
+    let names = h.state_mut().browser_visible_names();
     assert!(
         names.iter().any(|n| n == "visible_dir"),
         "dirs listed: {names:?}"
@@ -1258,27 +1359,28 @@ fn browser_hides_dot_entries_and_lists_only_folders_for_workspaces() {
         h.event(eframe::egui::Event::Text(c.to_string()));
         h.step();
     }
-    let names = h.state().browser_visible_names();
+    let names = h.state_mut().browser_visible_names();
     assert!(
         names.iter().any(|n| n == ".hidden_dir"),
         "hidden entries appear when filtering: {names:?}"
     );
 
-    // Workspace mode (Ctrl+Shift+O): only folders, no files.
+    // Ctrl+Shift+O opens the same overlay: files stay visible, and a
+    // folder becomes a workspace with Ctrl+Enter — no second menu.
     key(&h, eframe::egui::Key::Escape, false, false);
     frames(&mut h, 2);
     key(&h, eframe::egui::Key::O, true, true);
     frames(&mut h, 2);
-    let names = h.state().browser_visible_names();
+    let names = h.state_mut().browser_visible_names();
     assert!(
         names.iter().any(|n| n == "visible_dir"),
         "folders listed: {names:?}"
     );
     assert!(
-        !names.iter().any(|n| n == "plain.txt"),
-        "files hidden when picking a workspace: {names:?}"
+        names.iter().any(|n| n == "plain.txt"),
+        "files are listed in the one unified menu: {names:?}"
     );
-    save_png(&mut h, "browser_workspace_folders_only");
+    save_png(&mut h, "browser_unified");
 }
 
 // ---- Deep QA sweep -----------------------------------------------------------
@@ -1404,7 +1506,7 @@ fn browser_left_arrow_goes_up() {
     frames(&mut h, 2);
     h.state_mut().set_browser_filter("sub");
     frames(&mut h, 2);
-    key(&h, eframe::egui::Key::ArrowRight, false, false);
+    key(&h, eframe::egui::Key::Enter, false, false);
     frames(&mut h, 2);
     let inside = h.state().browser_dir_display();
 
