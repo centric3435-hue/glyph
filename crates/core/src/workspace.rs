@@ -138,6 +138,20 @@ impl WorkspaceIndex {
         now: u64,
         limit: usize,
     ) -> Vec<FileMatch> {
+        self.search_filtered(query, recent, now, limit, |_| true)
+    }
+
+    /// Like [`WorkspaceIndex::search`], but only scores files accepted by
+    /// `keep`. Ctrl+P uses this to search just the four supported types
+    /// instead of ranking every language and filtering afterwards.
+    pub fn search_filtered(
+        &self,
+        query: &str,
+        recent: &[RecentEntry],
+        now: u64,
+        limit: usize,
+        keep: impl Fn(&IndexedFile) -> bool,
+    ) -> Vec<FileMatch> {
         if limit == 0 {
             return Vec::new();
         }
@@ -146,6 +160,9 @@ impl WorkspaceIndex {
         let q_lower: String = q.chars().flat_map(char::to_lowercase).collect();
         let mut matches = Vec::new();
         for file in &self.files {
+            if !keep(file) {
+                continue;
+            }
             let fuzzy = match fuzzy_score_lower(&file.lower, &q_lower) {
                 Some(score) => score,
                 None => continue,
@@ -210,6 +227,49 @@ impl WorkspaceIndex {
         });
         out.truncate(limit);
         out
+    }
+
+    /// Add a newly created/opened file without rescanning the workspace, so
+    /// Ctrl+P sees it immediately. Returns true when the index changed.
+    pub fn add_file(&mut self, path: &Path) -> bool {
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let Ok(relative) = path.strip_prefix(&self.root) else {
+            return false;
+        };
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            return false;
+        };
+        if !is_indexable_file(name) {
+            return false;
+        }
+        let display = normalize_path(relative);
+        if self.files.iter().any(|file| file.path == path) {
+            return false;
+        }
+        let lower: Vec<char> = display.chars().flat_map(char::to_lowercase).collect();
+        let position = self
+            .files
+            .binary_search_by(|file| file.display.cmp(&display))
+            .unwrap_or_else(|index| index);
+        self.files.insert(
+            position,
+            IndexedFile {
+                path: path.clone(),
+                display: display.clone(),
+                lower,
+            },
+        );
+        let mut index = 0;
+        while let Some(found) = display[index..].find('/') {
+            let end = index + found;
+            let dir = &display[..end];
+            if !self.dirs.iter().any(|known| known == dir) {
+                self.dirs.push(dir.to_string());
+                self.dirs.sort();
+            }
+            index = end + 1;
+        }
+        true
     }
 }
 
@@ -661,5 +721,43 @@ mod dir_tests {
         fs::create_dir_all(temp.path().join("empty")).unwrap();
         let index = WorkspaceIndex::scan(temp.path()).unwrap();
         assert!(index.search_dirs("", 10).is_empty());
+    }
+
+    #[test]
+    fn add_file_updates_search_and_dirs() {
+        let temp = tempfile::tempdir().unwrap();
+        let index_root = temp.path();
+        let mut index = WorkspaceIndex::scan(index_root).unwrap();
+        let file = index_root.join("src/fresh.py");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "x = 1\n").unwrap();
+
+        assert!(index.add_file(&file), "new file indexed");
+        assert!(!index.add_file(&file), "the same file is not added twice");
+        let hits = index.search_filtered("fresh", &[], 0, 5, |_| true);
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].display.ends_with("src/fresh.py"));
+        assert!(index
+            .search_dirs("src", 5)
+            .iter()
+            .any(|d| d.display == "src/"));
+    }
+
+    #[test]
+    fn filtered_search_only_ranks_allowed_files() {
+        let temp = tempfile::tempdir().unwrap();
+        for i in 0..20 {
+            put(temp.path(), &format!("src/main{i}.rs"));
+        }
+        put(temp.path(), "src/main.py");
+        let index = WorkspaceIndex::scan(temp.path()).unwrap();
+
+        let hits = index.search_filtered("main", &[], 0, 5, |file| {
+            file.path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("py"))
+        });
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].display.ends_with("main.py"));
     }
 }

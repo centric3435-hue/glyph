@@ -18,6 +18,7 @@ use glyph_core::search::{self, Match, SearchOptions};
 use glyph_core::workspace::{FileMatch, RecentEntry, WorkspaceIndex};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const HIGHLIGHT_DEBOUNCE: Duration = Duration::from_millis(150);
@@ -376,6 +377,11 @@ fn command_list() -> &'static [CommandDef] {
                 run: |glyph, _ctx| glyph.rebuild_global_index(),
             },
             CommandDef {
+                label: "Reload workspace index",
+                shortcut: "",
+                run: |glyph, _ctx| glyph.rescan_workspace(),
+            },
+            CommandDef {
                 label: "Use this folder as workspace",
                 shortcut: "",
                 run: |glyph, _ctx| {
@@ -622,6 +628,35 @@ fn workspace_result_job(
     job
 }
 
+/// A file to open when a workspace is chosen: code first, docs last, and
+/// shallow files before deep ones.
+fn first_workspace_file(index: &WorkspaceIndex) -> Option<PathBuf> {
+    index
+        .files()
+        .iter()
+        .min_by_key(|file| {
+            (
+                auto_open_priority(&file.path),
+                file.display.matches('/').count(),
+                file.display.as_str(),
+            )
+        })
+        .map(|file| file.path.clone())
+}
+
+fn auto_open_priority(path: &Path) -> u8 {
+    match path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| extension.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("py") | Some("java") => 0,
+        Some("md") | Some("txt") => 2,
+        _ => 1,
+    }
+}
+
 /// Soft accent wash used by rows and chips.
 fn accent_wash(theme: &Theme, alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(theme.accent.r(), theme.accent.g(), theme.accent.b(), alpha)
@@ -834,9 +869,11 @@ pub struct Glyph {
     file_pilot: Option<String>,
     /// Search results cached per query — recomputing the fuzzy rank over the
     /// whole file index every frame was making overlays jank on big projects.
-    finder_cache: Option<(String, Vec<FinderRow>)>,
+    finder_cache: Option<(String, Arc<Vec<FinderRow>>)>,
     palette_cache: Option<(String, Vec<PaletteEntry>)>,
     find_cache: Option<(String, Vec<Match>)>,
+    /// A workspace was chosen and we still owe the user a file from it.
+    pending_auto_open: bool,
     /// Test override for where settings/recent live (None → user config dir).
     settings_dir: Option<PathBuf>,
     error: Option<String>,
@@ -906,6 +943,7 @@ impl Glyph {
             finder_cache: None,
             palette_cache: None,
             find_cache: None,
+            pending_auto_open: false,
             settings_dir: settings_dir.clone(),
             error,
         };
@@ -925,7 +963,7 @@ impl Glyph {
             if let Some(workspace) = session.workspace.clone() {
                 let root = PathBuf::from(&workspace);
                 if root.is_dir() {
-                    app.set_workspace(root);
+                    app.set_workspace_no_open(root);
                 }
             }
             if let Some(file) = session.file.clone() {
@@ -990,12 +1028,25 @@ impl Glyph {
         if self.buffer.path() == Some(path.as_path()) {
             return;
         }
+        // Opening something inside the chosen workspace satisfies the
+        // "find me a file there" promise; do not replace it later.
+        if self
+            .workspace_root
+            .as_ref()
+            .is_some_and(|root| path.starts_with(root))
+        {
+            self.pending_auto_open = false;
+        }
         // Autosave means never blocking a switch on "unsaved changes": flush
         // the outgoing buffer, then swap. Nothing typed is ever discarded.
         self.flush_save();
         match Buffer::open(&path) {
             Ok(buffer) => {
                 self.buffer = buffer;
+                // New/opened files become searchable immediately.
+                self.global_index.ensure_file(&path);
+                self.note_workspace_file(&path);
+                self.finder_cache = None;
                 self.save_seq += 1; // any in-flight save is now stale
                 self.dirty_at = None;
                 self.editor = EditorState::default();
@@ -1126,7 +1177,7 @@ impl Glyph {
             .is_some_and(|workspace| path.starts_with(workspace));
         if !already_here {
             if let Some(root) = self.nearest_project_root(&path) {
-                self.set_workspace(root);
+                self.set_workspace_no_open(root);
             }
         }
         self.open_file(path);
@@ -1137,11 +1188,11 @@ impl Glyph {
     /// Ctrl+P: files in the chosen workspace only.
     /// Ctrl+O: files **and** folders anywhere on the local drives.
     /// Ctrl+R: recent workspaces.
-    fn finder_rows(&mut self) -> Vec<FinderRow> {
+    fn finder_rows(&mut self) -> Arc<Vec<FinderRow>> {
         let query = self.finder.query.clone();
         if let Some((cached, rows)) = &self.finder_cache {
             if *cached == query {
-                return rows.clone();
+                return Arc::clone(rows);
             }
         }
 
@@ -1170,21 +1221,21 @@ impl Glyph {
                             }
                         }
                     } else {
-                        // Search wider than the visible limit, then keep the
-                        // allowed extensions so a py/java/md/txt hit is never
-                        // hidden behind 12 Rust/JS files.
-                        for found in index.search(&q, &self.recent, unix_now(), 500) {
-                            if !is_search_path(&found.path) {
-                                continue;
-                            }
+                        // Score only the four supported types; ranking every
+                        // Rust/JS file first and filtering afterwards could
+                        // hide the result the user wanted.
+                        for found in index.search_filtered(
+                            &q,
+                            &self.recent,
+                            unix_now(),
+                            FINDER_LIMIT,
+                            |file| is_search_path(&file.path),
+                        ) {
                             rows.push(FinderRow::File {
                                 display: found.display,
                                 path: found.path,
                                 score: found.score,
                             });
-                            if rows.len() >= FINDER_LIMIT {
-                                break;
-                            }
                         }
                     }
                 }
@@ -1351,9 +1402,15 @@ impl Glyph {
                 true
             }
         });
-        rows.truncate(FINDER_LIMIT);
+        let cap = if mode == FinderMode::Files && query.trim().is_empty() {
+            FINDER_BROWSE_LIMIT
+        } else {
+            FINDER_LIMIT
+        };
+        rows.truncate(cap);
 
-        self.finder_cache = Some((query, rows.clone()));
+        let rows = Arc::new(rows);
+        self.finder_cache = Some((query, Arc::clone(&rows)));
         rows
     }
 
@@ -1530,7 +1587,8 @@ impl Glyph {
                             if searching {
                                 "No matches in this project"
                             } else if indexing {
-                                "Building file list…"
+                                // The status line above already explains it.
+                                ""
                             } else if has_workspace {
                                 "No .py, .java, .md, or .txt files here"
                             } else {
@@ -1552,11 +1610,13 @@ impl Glyph {
                             }
                         }
                     };
-                    ui.label(
-                        egui::RichText::new(message)
-                            .font(egui::FontId::monospace(13.0))
-                            .color(theme.muted),
-                    );
+                    if !message.is_empty() {
+                        ui.label(
+                            egui::RichText::new(message)
+                                .font(egui::FontId::monospace(13.0))
+                                .color(theme.muted),
+                        );
+                    }
                 } else {
                     egui::ScrollArea::vertical()
                         .max_height(row_h * 8.0)
@@ -1648,13 +1708,71 @@ impl Glyph {
     /// Start indexing a workspace: persist it as recent, clear the previous
     /// index, and scan in the background.
     fn set_workspace(&mut self, root: PathBuf) {
+        self.apply_workspace(root, true);
+    }
+
+    /// Restore/global-open path: change the workspace without replacing the
+    /// buffer that is about to be opened explicitly.
+    fn set_workspace_no_open(&mut self, root: PathBuf) {
+        self.apply_workspace(root, false);
+    }
+
+    fn apply_workspace(&mut self, root: PathBuf, auto_open: bool) {
+        let root = root.canonicalize().unwrap_or(root);
+        let inside = self
+            .buffer
+            .path()
+            .is_some_and(|path| path.starts_with(&root));
+        // Re-choosing the workspace you're already in should not restart the
+        // scan — but if the open buffer belongs elsewhere, still honour the
+        // "open a file here" promise.
+        if self.workspace_root.as_ref() == Some(&root) && self.workspace.is_some() {
+            if auto_open && !inside {
+                let target = self
+                    .most_recent_file_under(&root)
+                    .or_else(|| self.workspace.as_ref().and_then(first_workspace_file));
+                if let Some(path) = target {
+                    self.open_file(path);
+                }
+            }
+            return;
+        }
         self.workspace_root = Some(root.clone());
         self.workspace = None;
         self.workspace_error = None;
         self.workspace_worker.scan(root.clone());
-        self.record_workspace(root);
+        self.record_workspace(root.clone());
         self.finder_cache = None;
+        self.pending_auto_open = auto_open
+            && !self
+                .buffer
+                .path()
+                .is_some_and(|path| path.starts_with(&root));
+        // A file we opened here before is the best first file; opening it now
+        // avoids waiting for the index scan.
+        if self.pending_auto_open {
+            if let Some(path) = self.most_recent_file_under(&root) {
+                self.open_file(path);
+            }
+        }
         save_session(self);
+    }
+
+    fn note_workspace_file(&mut self, path: &Path) {
+        let added = self
+            .workspace
+            .as_mut()
+            .is_some_and(|index| index.add_file(path));
+        if added {
+            self.finder_cache = None;
+        }
+    }
+
+    fn most_recent_file_under(&self, root: &Path) -> Option<PathBuf> {
+        self.recent
+            .iter()
+            .find(|entry| entry.path.starts_with(root) && entry.path.is_file())
+            .map(|entry| entry.path.clone())
     }
 
     /// Remember a workspace for the finder's empty state and fuzzy matches.
@@ -1793,6 +1911,18 @@ impl Glyph {
             self.index_worker.rescan(cache);
             self.index_checked_at = Some(Instant::now());
         }
+    }
+
+    /// Pick up files created outside the editor without re-choosing the
+    /// workspace (the picker short-circuits the same root).
+    fn rescan_workspace(&mut self) {
+        let Some(root) = self.workspace_root.clone() else {
+            return;
+        };
+        self.workspace = None;
+        self.workspace_error = None;
+        self.workspace_worker.scan(root);
+        self.finder_cache = None;
     }
 
     // ---- command palette ----------------------------------------------------
@@ -2672,6 +2802,8 @@ impl Glyph {
                 self.buffer.set_path(Some(path.clone()));
                 self.buffer.set_clean();
                 self.error = None;
+                self.global_index.ensure_file(&path);
+                self.finder_cache = None;
                 if !self.is_draft(&path) {
                     self.record_open(&path);
                 }
@@ -2699,7 +2831,11 @@ impl Glyph {
             if path.is_empty() {
                 return;
             }
-            self.save_to(PathBuf::from(path));
+            let path = PathBuf::from(path);
+            self.save_to(path.clone());
+            if self.buffer.path() == Some(path.as_path()) {
+                self.note_workspace_file(&path);
+            }
         }
     }
 
@@ -2930,7 +3066,7 @@ impl Glyph {
     }
 
     pub(crate) fn start_workspace_for_test(&mut self, root: PathBuf) {
-        self.set_workspace(root);
+        self.set_workspace_no_open(root);
     }
 
     pub(crate) fn workspace_ready(&self) -> bool {
@@ -2942,7 +3078,10 @@ impl Glyph {
     }
 
     pub(crate) fn set_projects_for_test(&mut self, projects: Vec<PathBuf>) {
-        self.projects = projects;
+        self.projects = projects
+            .into_iter()
+            .map(|path| path.canonicalize().unwrap_or(path))
+            .collect();
         self.finder_cache = None;
     }
 
@@ -3089,16 +3228,31 @@ impl eframe::App for Glyph {
         if let Some(result) = self.workspace_worker.poll() {
             match result {
                 Ok(index) => {
+                    let auto_path = if self.pending_auto_open {
+                        first_workspace_file(&index)
+                    } else {
+                        None
+                    };
+                    self.pending_auto_open = false;
                     self.workspace_root = Some(index.root().to_path_buf());
+                    // Every allowed workspace file is globally searchable.
+                    for file in index.files() {
+                        self.global_index.ensure_file(&file.path);
+                    }
                     self.workspace = Some(index);
                     self.workspace_error = None;
                     self.finder.selected = 0;
                     // Fresh index — any cached file results are stale.
                     self.finder_cache = None;
                     self.palette_cache = None;
-                    // Workspace matches join the Open overlay once indexed.
+                    if let Some(path) = auto_path {
+                        self.open_file(path);
+                    }
                 }
-                Err(error) => self.workspace_error = Some(error),
+                Err(error) => {
+                    self.pending_auto_open = false;
+                    self.workspace_error = Some(error);
+                }
             }
         }
         if let Some(projects) = self.project_worker.poll() {

@@ -1067,6 +1067,9 @@ fn file_finder_lists_workspace_files_immediately() {
     ] {
         std::fs::write(root.path().join(name), body).unwrap();
     }
+    for i in 0..20 {
+        std::fs::write(root.path().join(format!("extra_{i}.py")), "x = 1\n").unwrap();
+    }
 
     h.state_mut()
         .start_workspace_for_test(root.path().to_path_buf());
@@ -1089,6 +1092,11 @@ fn file_finder_lists_workspace_files_immediately() {
     assert!(
         !results.iter().any(|r| r == "noise.rs"),
         "only .py/.java/.md/.txt are listed: {results:?}"
+    );
+    assert!(
+        results.len() > 14,
+        "the browse list is not capped at the search limit: {} rows",
+        results.len()
     );
     save_png(&mut h, "finder_list");
 
@@ -1372,6 +1380,161 @@ fn ctrl_r_lists_recent_projects_and_switches() {
             .unwrap(),
         first.path().canonicalize().unwrap()
     );
+}
+
+#[test]
+fn choosing_a_workspace_opens_a_code_file_inside_it() {
+    let sample = sample_py();
+    let (mut h, _config) = harness_with_fresh_config(&sample, "auto_open_index");
+    let root = tempfile::Builder::new()
+        .prefix("glyphauto")
+        .tempdir()
+        .unwrap();
+    std::fs::write(root.path().join("README.md"), "# readme\n").unwrap();
+    let code = root.path().join("src/main.py");
+    std::fs::create_dir_all(code.parent().unwrap()).unwrap();
+    std::fs::write(&code, "print('auto')\n").unwrap();
+
+    key(&h, eframe::egui::Key::O, true, false);
+    frames(&mut h, 2);
+    h.state_mut()
+        .set_finder_query(&root.path().to_string_lossy());
+    frames(&mut h, 2);
+    key(&h, eframe::egui::Key::Enter, false, false);
+
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        h.step();
+        std::thread::sleep(Duration::from_millis(10));
+        if h.state().workspace_ready()
+            && h.state()
+                .current_path()
+                .is_some_and(|path| path.starts_with(root.path()))
+        {
+            break;
+        }
+    }
+    assert!(h.state().workspace_ready(), "workspace scanned");
+    assert_eq!(
+        h.state().current_path().unwrap().canonicalize().unwrap(),
+        code.canonicalize().unwrap(),
+        "a code file from the new workspace is opened automatically"
+    );
+}
+
+#[test]
+fn choosing_a_recent_workspace_reopens_its_last_file() {
+    let sample = sample_py();
+    let (mut h, _config) = harness_with_fresh_config(&sample, "auto_open_recent");
+    let project = tempfile::Builder::new()
+        .prefix("glyphautoA")
+        .tempdir()
+        .unwrap();
+    let last = project.path().join("src/last.py");
+    std::fs::create_dir_all(last.parent().unwrap()).unwrap();
+    std::fs::write(&last, "print('last')\n").unwrap();
+    h.state_mut()
+        .start_workspace_for_test(project.path().to_path_buf());
+    h.state_mut().open_file_for_test(last.clone());
+
+    let other = tempfile::Builder::new()
+        .prefix("glyphautoB")
+        .tempdir()
+        .unwrap();
+    let other_file = other.path().join("other.py");
+    std::fs::write(&other_file, "print('other')\n").unwrap();
+    h.state_mut()
+        .start_workspace_for_test(other.path().to_path_buf());
+    h.state_mut().open_file_for_test(other_file);
+
+    key(&h, eframe::egui::Key::R, true, false);
+    frames(&mut h, 2);
+    let name = project
+        .path()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    h.state_mut().set_finder_query(&name);
+    frames(&mut h, 2);
+    let results = h.state_mut().finder_results();
+    let index = results
+        .iter()
+        .position(|row| row.contains(&name))
+        .unwrap_or_else(|| panic!("recent workspace listed: {results:?}"));
+    for _ in 0..index {
+        key(&h, eframe::egui::Key::ArrowDown, false, false);
+        h.step();
+    }
+    key(&h, eframe::egui::Key::Enter, false, false);
+    frames(&mut h, 3);
+
+    assert_eq!(
+        h.state().current_path().unwrap().canonicalize().unwrap(),
+        last.canonicalize().unwrap(),
+        "switching back reopens the file last used there"
+    );
+}
+
+#[test]
+fn enter_auto_indents_and_tab_uses_stops() {
+    let sample = "def greet():\n    return 1\n";
+    let mut h = harness_with(sample, "indent");
+
+    key(&h, eframe::egui::Key::End, false, false);
+    key(&h, eframe::egui::Key::Enter, false, false);
+    type_text(&h, "pass");
+    h.step();
+    assert_eq!(
+        h.state().line_content(1),
+        "    pass",
+        "Enter after a Python block opener indents one level"
+    );
+
+    key(&h, eframe::egui::Key::End, false, false);
+    key(&h, eframe::egui::Key::Enter, false, false);
+    h.step();
+    assert_eq!(
+        h.state().line_content(2),
+        "    ",
+        "Enter keeps the current indentation"
+    );
+
+    key(&h, eframe::egui::Key::Tab, false, false);
+    h.step();
+    assert_eq!(
+        h.state().line_content(2).chars().count(),
+        8,
+        "Tab advances to the next 4-column stop"
+    );
+
+    key(&h, eframe::egui::Key::Tab, false, true);
+    h.step();
+    assert_eq!(
+        h.state().line_content(2),
+        "    ",
+        "Shift+Tab removes one indent level"
+    );
+}
+
+#[test]
+fn ctrl_backspace_and_delete_remove_words() {
+    let sample = "hello world again\n";
+    let mut h = harness_with(sample, "word_delete");
+
+    key(&h, eframe::egui::Key::End, false, false);
+    key(&h, eframe::egui::Key::Backspace, true, false);
+    h.step();
+    assert_eq!(h.state().line_content(0), "hello world ");
+
+    key(&h, eframe::egui::Key::Backspace, true, false);
+    h.step();
+    assert_eq!(h.state().line_content(0), "hello ");
+
+    key(&h, eframe::egui::Key::Home, false, false);
+    key(&h, eframe::egui::Key::Delete, true, false);
+    h.step();
+    assert_eq!(h.state().line_content(0), " ");
 }
 
 #[test]

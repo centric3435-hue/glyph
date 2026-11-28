@@ -26,6 +26,7 @@ pub struct GlobalFile {
 
 impl GlobalFile {
     pub fn new(path: PathBuf) -> Self {
+        let path = normalize_path(path);
         let name_lower = path
             .file_name()
             .map(|n| n.to_string_lossy().to_ascii_lowercase())
@@ -46,6 +47,30 @@ impl GlobalFile {
     }
 }
 
+/// Paths from a drive walk are plain (`C:\...`); canonical paths elsewhere in
+/// the app are verbatim (`\\?\C:\...`). Normalise once so comparisons and
+/// de-duplication agree.
+fn normalize_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let original = path.to_string_lossy();
+        // Verbatim paths reject `/` separators; normalise first.
+        let text = original.replace('/', "\\");
+        let bytes = text.as_bytes();
+        let drive = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/');
+        if drive && !text.starts_with(r"\\?\") {
+            return PathBuf::from(format!(r"\\?\{}", text));
+        }
+        if text != original {
+            return PathBuf::from(text);
+        }
+    }
+    path
+}
+
 #[derive(Clone, Debug)]
 pub struct GlobalDir {
     pub path: PathBuf,
@@ -59,6 +84,7 @@ pub struct GlobalIndex {
     files: Vec<GlobalFile>,
     dirs: Vec<GlobalDir>,
     seen_dirs: HashSet<PathBuf>,
+    seen_files: HashSet<PathBuf>,
 }
 
 impl GlobalIndex {
@@ -71,6 +97,10 @@ impl GlobalIndex {
     }
 
     pub fn push(&mut self, path: PathBuf) {
+        let path = normalize_path(path);
+        if !self.seen_files.insert(path.clone()) {
+            return;
+        }
         if let Some(parent) = path.parent() {
             if self.seen_dirs.insert(parent.to_path_buf()) {
                 self.dirs.push(GlobalDir {
@@ -85,9 +115,20 @@ impl GlobalIndex {
         self.files.push(GlobalFile::new(path));
     }
 
+    /// Add a file if it is one of the indexed types and not already present.
+    pub fn ensure_file(&mut self, path: &Path) {
+        if is_search_path(path) {
+            self.push(path.to_path_buf());
+        }
+    }
+
     pub fn extend(&mut self, files: impl IntoIterator<Item = GlobalFile>) {
         for file in files {
-            if let Some(parent) = file.path.parent() {
+            let path = normalize_path(file.path);
+            if !self.seen_files.insert(path.clone()) {
+                continue;
+            }
+            if let Some(parent) = path.parent() {
                 if self.seen_dirs.insert(parent.to_path_buf()) {
                     self.dirs.push(GlobalDir {
                         path: parent.to_path_buf(),
@@ -98,7 +139,7 @@ impl GlobalIndex {
                     });
                 }
             }
-            self.files.push(file);
+            self.files.push(GlobalFile::new(path));
         }
     }
 
@@ -439,6 +480,7 @@ mod tests {
         let bytes = cache_bytes(index.files());
         let parsed = parse_cache(&bytes);
         assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[0], PathBuf::from(r"C:\a\one.txt"));
+        assert_eq!(parsed[0], index.files()[0].path);
+        assert!(parsed[0].ends_with("one.txt"));
     }
 }

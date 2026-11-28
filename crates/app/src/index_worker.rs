@@ -119,6 +119,7 @@ fn cache_is_fresh(cache: &Path, max_age: Duration) -> bool {
 
 fn run(tx: &Sender<IndexEvent>, cache: &Path, max_age: Duration, force: bool) {
     // Cached entries first: searchable from the very first frame.
+    let mut loaded_cache = false;
     if let Ok(bytes) = std::fs::read(cache) {
         let paths = parse_cache(&bytes);
         if !paths.is_empty() {
@@ -127,6 +128,7 @@ fn run(tx: &Sender<IndexEvent>, cache: &Path, max_age: Duration, force: bool) {
             if tx.send(IndexEvent::Replaced(index)).is_err() {
                 return;
             }
+            loaded_cache = true;
             if !force && cache_is_fresh(cache, max_age) {
                 let _ = tx.send(IndexEvent::Done { files: count });
                 return;
@@ -134,7 +136,6 @@ fn run(tx: &Sender<IndexEvent>, cache: &Path, max_age: Duration, force: bool) {
         }
     }
 
-    let had_cache = cache.exists();
     let mut writer = cache_writer(cache);
     let mut all: Vec<GlobalFile> = Vec::new();
     let mut batch: Vec<GlobalFile> = Vec::new();
@@ -145,7 +146,7 @@ fn run(tx: &Sender<IndexEvent>, cache: &Path, max_age: Duration, force: bool) {
             let _ = writeln!(writer, "{}", path.display());
         }
         let file = GlobalFile::new(path);
-        if had_cache {
+        if loaded_cache {
             // Refreshing under an existing index: swap at the end so the
             // current results are never cleared mid-scan.
             all.push(file);
@@ -170,8 +171,9 @@ fn run(tx: &Sender<IndexEvent>, cache: &Path, max_age: Duration, force: bool) {
     }
     finish_cache(cache);
 
-    if had_cache {
-        let index = GlobalIndex::from_paths(all.into_iter().map(|file| file.path));
+    if loaded_cache {
+        let mut index = GlobalIndex::default();
+        index.extend(all);
         let _ = tx.send(IndexEvent::Replaced(index));
     }
     let _ = tx.send(IndexEvent::Progress { files: count });

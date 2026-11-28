@@ -461,6 +461,117 @@ fn reveal_cursor(state: &mut EditorState, buffer: &Buffer, m: &Metrics, viewport
 
 // ---- editing helpers -----------------------------------------------------------
 
+/// Preserve the current line's indentation on Enter, adding one level after a
+/// block opener (`{`, `(`, `[`, Python's `:`).
+fn auto_indent(buffer: &Buffer, caret: usize) -> String {
+    let (line, _) = buffer.line_col(caret);
+    let start = buffer.line_start_char(line);
+    let before = buffer.slice(start, caret);
+    let leading: String = before
+        .chars()
+        .take_while(|ch| *ch == ' ' || *ch == '\t')
+        .collect();
+    let trimmed = before.trim_end();
+    if trimmed.trim_start().starts_with('#') {
+        return leading;
+    }
+    let opens_block = trimmed.ends_with('{')
+        || trimmed.ends_with('(')
+        || trimmed.ends_with('[')
+        || trimmed.ends_with(':');
+    if opens_block {
+        let unit = if leading.contains('\t') { "\t" } else { "    " };
+        format!("{leading}{unit}")
+    } else {
+        leading
+    }
+}
+
+/// Soft tabs: advance to the next 4-column stop.
+fn tab_stop_width(buffer: &Buffer, caret: usize) -> usize {
+    let (_, column) = buffer.line_col(caret);
+    4 - (column % 4)
+}
+
+/// Shift+Tab: remove up to one indent unit from the current line.
+fn unindent_line(
+    state: &mut EditorState,
+    buffer: &mut Buffer,
+    edits: &mut EditLog,
+    spans: &mut Option<Arc<Vec<Span>>>,
+) {
+    let (line, _) = buffer.line_col(state.cursor.head);
+    let start = buffer.line_start_char(line);
+    let end = buffer.line_end_char(line);
+    let mut removed = 0usize;
+    while removed < 4 {
+        match buffer.char_at(start + removed) {
+            Some(' ') => removed += 1,
+            Some('\t') => {
+                removed += 1;
+                break;
+            }
+            _ => break,
+        }
+    }
+    if removed == 0 || start + removed > end {
+        return;
+    }
+    let _new_group = buffer.edit(start, start + removed, "");
+    let record = EditRecord {
+        start,
+        removed,
+        inserted: 0,
+        multiline: false,
+    };
+    transform_spans(spans, &record);
+    edits.push(record);
+    let adjust = |value: usize| {
+        if value <= start {
+            value
+        } else if value < start + removed {
+            start
+        } else {
+            value - removed
+        }
+    };
+    state.cursor.anchor = adjust(state.cursor.anchor);
+    state.cursor.head = adjust(state.cursor.head);
+    state.galleys.clear();
+    state.goal_col = None;
+    state.reveal_cursor = true;
+}
+
+/// Delete a char range as one undoable edit (word deletion shortcuts).
+fn delete_span(
+    state: &mut EditorState,
+    buffer: &mut Buffer,
+    start: usize,
+    end: usize,
+    edits: &mut EditLog,
+    spans: &mut Option<Arc<Vec<Span>>>,
+) {
+    let start = start.min(buffer.len_chars());
+    let end = end.min(buffer.len_chars()).max(start);
+    if start == end {
+        return;
+    }
+    let multiline = buffer.slice(start, end).contains('\n');
+    let _new_group = buffer.edit(start, end, "");
+    let record = EditRecord {
+        start,
+        removed: end - start,
+        inserted: 0,
+        multiline,
+    };
+    transform_spans(spans, &record);
+    edits.push(record);
+    state.cursor = Cursor::collapsed(start);
+    state.galleys.clear();
+    state.goal_col = None;
+    state.reveal_cursor = true;
+}
+
 fn insert_text(
     state: &mut EditorState,
     buffer: &mut Buffer,
@@ -587,6 +698,24 @@ fn handle_key(
                 jump_word(state, buffer, true, mods.shift);
                 return;
             }
+            Key::Backspace => {
+                if state.cursor.is_selection() {
+                    delete_selection(state, buffer, edits, spans);
+                } else {
+                    let start = buffer::word_prev(buffer, state.cursor.head);
+                    delete_span(state, buffer, start, state.cursor.head, edits, spans);
+                }
+                return;
+            }
+            Key::Delete => {
+                if state.cursor.is_selection() {
+                    delete_selection(state, buffer, edits, spans);
+                } else {
+                    let end = buffer::word_next(buffer, state.cursor.head);
+                    delete_span(state, buffer, state.cursor.head, end, edits, spans);
+                }
+                return;
+            }
             Key::Home => {
                 jump(state, 0, mods.shift);
                 return;
@@ -600,8 +729,16 @@ fn handle_key(
     }
 
     match key {
-        Key::Enter => insert_text(state, buffer, "\n", edits, spans),
-        Key::Tab => insert_text(state, buffer, "    ", edits, spans),
+        Key::Enter => {
+            let indent = auto_indent(buffer, state.cursor.head);
+            insert_text(state, buffer, &format!("\n{indent}"), edits, spans);
+        }
+        Key::Tab if mods.shift => unindent_line(state, buffer, edits, spans),
+        Key::Tab => {
+            let spaces = tab_stop_width(buffer, state.cursor.head);
+            let text = " ".repeat(spaces);
+            insert_text(state, buffer, &text, edits, spans);
+        }
         Key::Backspace => {
             if state.cursor.is_selection() {
                 delete_selection(state, buffer, edits, spans);
