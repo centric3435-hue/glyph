@@ -2,6 +2,7 @@
 
 use crate::editor::{self, EditorState, FindMarker};
 use crate::highlight_worker::HighlightHandle;
+use crate::project_worker::ProjectWorker;
 use crate::save_worker::SaveHandle;
 use crate::theme::{Theme, ThemeName};
 use crate::workspace_worker::WorkspaceWorker;
@@ -67,6 +68,10 @@ struct Settings {
     /// Empty/None → auto-detect the standard install location.
     #[serde(default)]
     file_pilot: Option<String>,
+    /// Extra roots to scan for projects (Ctrl+O). Empty = sensible defaults
+    /// derived from your recent workspaces plus ~/dev, ~/projects, etc.
+    #[serde(default)]
+    project_roots: Vec<String>,
 }
 
 impl Default for Settings {
@@ -75,12 +80,23 @@ impl Default for Settings {
             theme: "everforest".into(),
             font_size: DEFAULT_FONT_SIZE,
             file_pilot: None,
+            project_roots: Vec::new(),
         }
     }
 }
 
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+enum FinderMode {
+    /// Ctrl+P: files in the current project.
+    #[default]
+    Files,
+    /// Ctrl+O: pick a workspace.
+    Workspaces,
+}
+
 #[derive(Default)]
 struct FinderState {
+    mode: FinderMode,
     open: bool,
     query: String,
     selected: usize,
@@ -183,7 +199,8 @@ struct WsMatch {
     snippet: String,
 }
 
-/// One result of the project search.
+/// One result of the finder. Which variants appear depends on the mode:
+/// Ctrl+P shows files, Ctrl+O shows workspaces.
 #[derive(Clone, Debug)]
 enum FinderRow {
     File {
@@ -191,13 +208,7 @@ enum FinderRow {
         path: PathBuf,
         score: i64,
     },
-    /// A folder in the workspace; activating it adopts it as the workspace.
-    Dir {
-        display: String,
-        path: PathBuf,
-        score: i64,
-    },
-    /// A workspace you used before, even if it is not indexed now.
+    /// A workspace you used before, or a project found by the scan.
     Workspace {
         display: String,
         path: PathBuf,
@@ -210,10 +221,10 @@ enum FinderRow {
 impl FinderRow {
     fn display(&self) -> String {
         match self {
-            FinderRow::File { display, .. } | FinderRow::Dir { display, .. } => display.clone(),
+            FinderRow::File { display, .. } => display.clone(),
             FinderRow::Workspace { display, .. } => format!("{display}/"),
             FinderRow::GoTo { path, is_dir } => {
-                let shown = clean_path_display(path);
+                let shown = clean_path_display(path).replace('\\', "/");
                 if *is_dir {
                     format!("{shown}/")
                 } else {
@@ -226,7 +237,6 @@ impl FinderRow {
     fn path(&self) -> &Path {
         match self {
             FinderRow::File { path, .. }
-            | FinderRow::Dir { path, .. }
             | FinderRow::Workspace { path, .. }
             | FinderRow::GoTo { path, .. } => path,
         }
@@ -234,18 +244,10 @@ impl FinderRow {
 
     fn score(&self) -> i64 {
         match self {
-            FinderRow::File { score, .. }
-            | FinderRow::Dir { score, .. }
-            | FinderRow::Workspace { score, .. } => *score,
+            FinderRow::File { score, .. } | FinderRow::Workspace { score, .. } => *score,
             FinderRow::GoTo { .. } => i64::MAX,
         }
     }
-}
-
-fn workspace_label(path: &Path) -> String {
-    path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| clean_path_display(path))
 }
 
 /// Path-input overlay for "Save as…" (relocating a draft or a saved file).
@@ -339,9 +341,9 @@ fn command_list() -> &'static [CommandDef] {
                 },
             },
             CommandDef {
-                label: "Search project",
+                label: "Search project files",
                 shortcut: "Ctrl+P",
-                run: |glyph, _ctx| glyph.open_finder(),
+                run: |glyph, _ctx| glyph.open_finder(FinderMode::Files),
             },
             CommandDef {
                 label: "Save now",
@@ -354,9 +356,9 @@ fn command_list() -> &'static [CommandDef] {
                 run: |glyph, _ctx| glyph.open_save_as(),
             },
             CommandDef {
-                label: "Search project (files and folders)…",
+                label: "Open workspace…",
                 shortcut: "Ctrl+O",
-                run: |glyph, _ctx| glyph.open_finder(),
+                run: |glyph, _ctx| glyph.open_finder(FinderMode::Workspaces),
             },
             CommandDef {
                 label: "Use this folder as workspace",
@@ -364,7 +366,7 @@ fn command_list() -> &'static [CommandDef] {
                 run: |glyph, _ctx| {
                     let dir = glyph.browse_root();
                     glyph.set_workspace(dir);
-                    glyph.open_finder();
+                    glyph.open_finder(FinderMode::Files);
                 },
             },
             CommandDef {
@@ -572,6 +574,35 @@ fn file_result_job(
     job
 }
 
+/// Workspace row: folder glyph, dim parent path, bright project name.
+fn workspace_result_job(
+    display: &str,
+    query: &str,
+    theme: &Theme,
+    max_chars: usize,
+) -> egui::text::LayoutJob {
+    let (parent, name) = match display.rsplit_once('/') {
+        Some((parent, name)) => (format!("{parent}/"), name.to_string()),
+        None => (String::new(), display.to_string()),
+    };
+    let budget = max_chars.saturating_sub(name.chars().count() + 3);
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        "›  ",
+        0.0,
+        egui::text::TextFormat::simple(theme.font_id(), theme.accent),
+    );
+    if !parent.is_empty() {
+        job.append(
+            &fit_head(&parent, budget),
+            0.0,
+            egui::text::TextFormat::simple(theme.font_id(), theme.muted),
+        );
+    }
+    append_highlighted(&mut job, &name, query, theme);
+    job
+}
+
 /// Soft accent wash used by rows and chips.
 fn accent_wash(theme: &Theme, alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(theme.accent.r(), theme.accent.g(), theme.accent.b(), alpha)
@@ -759,6 +790,11 @@ pub struct Glyph {
     workspace_worker: WorkspaceWorker,
     workspace: Option<WorkspaceIndex>,
     workspace_root: Option<PathBuf>,
+    project_worker: ProjectWorker,
+    /// Project roots discovered by the background scan, cached on disk.
+    projects: Vec<PathBuf>,
+    projects_scanned_at: Option<Instant>,
+    project_roots_setting: Vec<String>,
     workspace_error: Option<String>,
     recent: Vec<RecentEntry>,
     finder: FinderState,
@@ -823,6 +859,10 @@ impl Glyph {
             workspace_worker: WorkspaceWorker::new(),
             workspace: None,
             workspace_root: None,
+            project_worker: ProjectWorker::new(),
+            projects: load_projects_in(settings_dir.as_deref()),
+            projects_scanned_at: None,
+            project_roots_setting: settings.project_roots.clone(),
             workspace_error: None,
             recent: load_recent_in(settings_dir.as_deref()),
             finder: FinderState::default(),
@@ -838,6 +878,10 @@ impl Glyph {
             error,
         };
         app.request_highlight(true);
+        // Warm the workspace picker with a background project scan (tests
+        // inject their project list instead of touching the real disk).
+        #[cfg(not(test))]
+        app.start_project_scan();
         if let Some(path) = initial_path {
             app.record_open(&path);
         } else {
@@ -949,18 +993,21 @@ impl Glyph {
             .unwrap_or_else(|| PathBuf::from("."))
     }
 
-    /// Open the one project search — Ctrl+O, Ctrl+Shift+O and Ctrl+P all
-    /// land here. No tree: just a field over the indexed workspace.
-    fn open_finder(&mut self) {
+    /// Ctrl+P opens files; Ctrl+O opens the workspace picker.
+    fn open_finder(&mut self, mode: FinderMode) {
         self.palette.open = false;
         self.save_as.open = false;
         self.search.close_all();
+        self.finder.mode = mode;
         self.finder.open = true;
         self.finder.query.clear();
         self.finder.selected = 0;
         self.finder.focus = true;
         self.finder.scroll_to_selected = false;
         self.finder_cache = None;
+        if mode == FinderMode::Workspaces {
+            self.start_project_scan_if_stale();
+        }
     }
 
     /// An absolute or `~`-anchored path that exists, and whether it is a
@@ -1011,11 +1058,27 @@ impl Glyph {
         clean_path_display(path).replace('\\', "/")
     }
 
-    /// Rows for the current query, cached per query.
+    /// `C:\Users\me\dev\app` → `~/dev/app`, for workspace rows.
+    fn compact_path(&self, path: &Path) -> String {
+        let cleaned = clean_path_display(path).replace('\\', "/");
+        if let Some(home) = dirs::home_dir() {
+            let home = clean_path_display(&home).replace('\\', "/");
+            if let Some(rest) = cleaned.strip_prefix(home.as_str()) {
+                let rest = rest.trim_start_matches('/');
+                if rest.is_empty() {
+                    return "~".to_string();
+                }
+                return format!("~/{rest}");
+            }
+        }
+        cleaned
+    }
+
+    /// Rows for the current mode and query, cached per query.
     ///
-    /// Typing searches every file and folder in the indexed workspace at any
-    /// depth, then recent files and recent workspaces. An empty query shows
-    /// only recents — never a dump of the tree.
+    /// Ctrl+P: files anywhere in the indexed workspace.
+    /// Ctrl+O: recent workspaces plus every project found by the background
+    /// scan. Neither mode ever lists the other's kind.
     fn finder_rows(&mut self) -> Vec<FinderRow> {
         let query = self.finder.query.clone();
         if let Some((cached, rows)) = &self.finder_cache {
@@ -1025,79 +1088,103 @@ impl Glyph {
         }
 
         let q = query.trim().to_string();
+        let mode = self.finder.mode;
         let typed = self.typed_path_target();
         let mut rows: Vec<FinderRow> = Vec::new();
 
-        if q.is_empty() {
-            for entry in self.recent.iter().take(8) {
-                rows.push(FinderRow::File {
-                    display: self.path_display(&entry.path),
-                    path: entry.path.clone(),
-                    score: 0,
-                });
-            }
-            for workspace in self.recent_workspaces.iter().take(6) {
-                rows.push(FinderRow::Workspace {
-                    display: workspace_label(workspace),
-                    path: workspace.clone(),
-                    score: 0,
-                });
-            }
-        } else {
-            let now = unix_now();
-            if let Some(index) = self.workspace.as_ref() {
-                for found in index.search(&q, &self.recent, now, 10) {
-                    rows.push(FinderRow::File {
-                        display: found.display,
-                        path: found.path,
-                        score: found.score,
-                    });
-                }
-                for dir in index.search_dirs(&q, 4) {
-                    rows.push(FinderRow::Dir {
-                        display: dir.display,
-                        path: dir.path,
-                        score: dir.score,
-                    });
-                }
-            } else {
-                // Indexing (or no workspace): recents still answer.
-                for entry in &self.recent {
-                    let display = self.path_display(&entry.path);
-                    if let Some(score) = glyph_core::workspace::fuzzy_score(&display, &q) {
+        match mode {
+            FinderMode::Files => {
+                if q.is_empty() {
+                    for entry in self.recent.iter().take(8) {
                         rows.push(FinderRow::File {
-                            display,
+                            display: self.path_display(&entry.path),
                             path: entry.path.clone(),
-                            score,
+                            score: 0,
                         });
                     }
+                } else if let Some(index) = self.workspace.as_ref() {
+                    for found in index.search(&q, &self.recent, unix_now(), 12) {
+                        rows.push(FinderRow::File {
+                            display: found.display,
+                            path: found.path,
+                            score: found.score,
+                        });
+                    }
+                } else {
+                    // Indexing (or no workspace): recents still answer.
+                    for entry in &self.recent {
+                        let display = self.path_display(&entry.path);
+                        if let Some(score) = glyph_core::workspace::fuzzy_score(&display, &q) {
+                            rows.push(FinderRow::File {
+                                display,
+                                path: entry.path.clone(),
+                                score,
+                            });
+                        }
+                    }
+                }
+                if let Some((path, false)) = typed {
+                    rows.retain(|row| row.path() != path);
+                    rows.insert(
+                        0,
+                        FinderRow::GoTo {
+                            path,
+                            is_dir: false,
+                        },
+                    );
                 }
             }
-            for workspace in &self.recent_workspaces {
-                let label = workspace_label(workspace);
-                let score = glyph_core::workspace::fuzzy_score(&label, &q).or_else(|| {
-                    glyph_core::workspace::fuzzy_score(&clean_path_display(workspace), &q)
-                });
-                if let Some(score) = score {
-                    rows.push(FinderRow::Workspace {
-                        display: label,
-                        path: workspace.clone(),
-                        score,
+            FinderMode::Workspaces => {
+                if q.is_empty() {
+                    for workspace in self.recent_workspaces.iter().take(6) {
+                        rows.push(FinderRow::Workspace {
+                            display: self.compact_path(workspace),
+                            path: workspace.clone(),
+                            score: 0,
+                        });
+                    }
+                    for project in self.projects.iter().take(12) {
+                        if self.recent_workspaces.contains(project) {
+                            continue;
+                        }
+                        rows.push(FinderRow::Workspace {
+                            display: self.compact_path(project),
+                            path: project.clone(),
+                            score: 0,
+                        });
+                    }
+                } else {
+                    for workspace in &self.recent_workspaces {
+                        let display = self.compact_path(workspace);
+                        if let Some(score) = glyph_core::workspace::fuzzy_score(&display, &q) {
+                            rows.push(FinderRow::Workspace {
+                                display,
+                                path: workspace.clone(),
+                                score,
+                            });
+                        }
+                    }
+                    for project in &self.projects {
+                        let display = self.compact_path(project);
+                        if let Some(score) = glyph_core::workspace::fuzzy_score(&display, &q) {
+                            rows.push(FinderRow::Workspace {
+                                display,
+                                path: project.clone(),
+                                score,
+                            });
+                        }
+                    }
+                    rows.sort_by(|a, b| {
+                        b.score()
+                            .cmp(&a.score())
+                            .then_with(|| a.display().cmp(&b.display()))
                     });
                 }
+                if let Some((path, true)) = typed {
+                    rows.retain(|row| row.path() != path);
+                    rows.insert(0, FinderRow::GoTo { path, is_dir: true });
+                }
             }
-            rows.sort_by(|a, b| {
-                b.score()
-                    .cmp(&a.score())
-                    .then_with(|| a.display().cmp(&b.display()))
-            });
-        }
-
-        // A typed path is always the first, explicit answer; never duplicate
-        // it with a fuzzy hit.
-        if let Some((path, is_dir)) = typed {
-            rows.retain(|row| row.path() != path);
-            rows.insert(0, FinderRow::GoTo { path, is_dir });
         }
 
         let mut seen: Vec<PathBuf> = Vec::new();
@@ -1123,9 +1210,7 @@ impl Glyph {
         self.finder.open = false;
         match item {
             FinderRow::File { path, .. } => self.open_file(path),
-            FinderRow::Dir { path, .. } | FinderRow::Workspace { path, .. } => {
-                self.set_workspace(path)
-            }
+            FinderRow::Workspace { path, .. } => self.set_workspace(path),
             FinderRow::GoTo { path, is_dir } => {
                 if is_dir {
                     self.set_workspace(path);
@@ -1136,29 +1221,7 @@ impl Glyph {
         }
     }
 
-    fn finder_use_as_workspace(&mut self) {
-        let Some(item) = self.finder_rows().get(self.finder.selected).cloned() else {
-            return;
-        };
-        let target = match item {
-            FinderRow::Dir { path, .. } | FinderRow::Workspace { path, .. } => Some(path),
-            FinderRow::File { path, .. } => path.parent().map(Path::to_path_buf),
-            FinderRow::GoTo { path, is_dir } => {
-                if is_dir {
-                    Some(path)
-                } else {
-                    path.parent().map(Path::to_path_buf)
-                }
-            }
-        };
-        if let Some(dir) = target {
-            self.finder.open = false;
-            self.set_workspace(dir);
-        }
-    }
-
-    /// Finder keyboard: up/down, Enter opens or adopts, Ctrl+Enter adopts the
-    /// containing folder, Esc closes.
+    /// Finder keyboard: up/down, Enter does what the mode does, Esc closes.
     fn update_finder(&mut self, ui: &mut egui::Ui) {
         if !self.finder.open {
             return;
@@ -1181,10 +1244,6 @@ impl Glyph {
             }
         }
 
-        if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Enter)) {
-            self.finder_use_as_workspace();
-            return;
-        }
         if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
             self.finder_activate(self.finder.selected);
         }
@@ -1205,11 +1264,21 @@ impl Glyph {
 
         let focus = self.finder.focus;
         self.finder.focus = false;
+        let mode = self.finder.mode;
         let indexing = self.workspace_root.is_some() && self.workspace.is_none();
         let has_workspace = self.workspace_root.is_some();
-        let hint = match self.workspace_root.as_ref().and_then(|p| p.file_name()) {
-            Some(name) => format!("Search {}…", name.to_string_lossy()),
-            None => "Search this project…".to_string(),
+        let scanning = self.project_worker.scanning;
+        let hint = match mode {
+            FinderMode::Files => match self.workspace_root.as_ref().and_then(|p| p.file_name()) {
+                Some(name) => format!("Search {}…", name.to_string_lossy()),
+                None => "Search this project…".to_string(),
+            },
+            FinderMode::Workspaces => "Search workspaces…".to_string(),
+        };
+        let enter_label = if mode == FinderMode::Workspaces {
+            "use workspace"
+        } else {
+            "open"
         };
         let searching = !self.finder.query.trim().is_empty();
 
@@ -1268,7 +1337,7 @@ impl Glyph {
                     });
                 ui.add_space(8.0);
 
-                if indexing {
+                if indexing && mode == FinderMode::Files {
                     ui.label(
                         egui::RichText::new("Indexing workspace…")
                             .font(egui::FontId::monospace(11.0))
@@ -1278,14 +1347,25 @@ impl Glyph {
                 }
 
                 if count == 0 {
-                    let message = if !searching {
-                        if has_workspace {
-                            "Start typing to search this project"
-                        } else {
-                            "No workspace — type a folder path and press Enter"
+                    let message = match mode {
+                        FinderMode::Files => {
+                            if searching {
+                                "No matches in this project"
+                            } else if has_workspace {
+                                "Start typing to search this project"
+                            } else {
+                                "No workspace — press Ctrl+O to choose one"
+                            }
                         }
-                    } else {
-                        "No matches in this project"
+                        FinderMode::Workspaces => {
+                            if searching {
+                                "No matching workspaces"
+                            } else if scanning {
+                                "Scanning for projects…"
+                            } else {
+                                "No projects yet — type a folder path"
+                            }
+                        }
                     };
                     ui.label(
                         egui::RichText::new(message)
@@ -1308,25 +1388,15 @@ impl Glyph {
                                         file_result_job(display, &finder.query, &theme, budget),
                                         ext_tag(path),
                                     ),
-                                    FinderRow::Dir { display, .. }
-                                    | FinderRow::Workspace { display, .. } => {
-                                        let mut job = egui::text::LayoutJob::default();
-                                        job.append(
-                                            "›  ",
-                                            0.0,
-                                            egui::text::TextFormat::simple(
-                                                theme.font_id(),
-                                                theme.accent,
-                                            ),
-                                        );
-                                        append_highlighted(
-                                            &mut job,
+                                    FinderRow::Workspace { display, .. } => (
+                                        workspace_result_job(
                                             display,
                                             &finder.query,
                                             &theme,
-                                        );
-                                        (job, Some("workspace".to_string()))
-                                    }
+                                            budget,
+                                        ),
+                                        Some("workspace".to_string()),
+                                    ),
                                     FinderRow::GoTo { path, is_dir } => {
                                         let mut job = egui::text::LayoutJob::default();
                                         job.append(
@@ -1379,8 +1449,7 @@ impl Glyph {
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    key_hint(ui, &theme, "↵", "open");
-                    key_hint(ui, &theme, "Ctrl+↵", "workspace");
+                    key_hint(ui, &theme, "↵", enter_label);
                     key_hint(ui, &theme, "esc", "close");
                 });
             });
@@ -1410,6 +1479,92 @@ impl Glyph {
         self.recent_workspaces.insert(0, path);
         self.recent_workspaces.truncate(WORKSPACE_HISTORY);
         persist_workspaces_in(self.settings_dir.as_deref(), &self.recent_workspaces);
+    }
+
+    /// Roots the background project scan walks. An explicit setting wins;
+    /// otherwise: the folders around your recent workspaces, plus the usual
+    /// project homes.
+    #[cfg(not(test))]
+    fn project_roots(&self) -> Vec<PathBuf> {
+        let mut roots: Vec<PathBuf> = Vec::new();
+        if !self.project_roots_setting.is_empty() {
+            roots.extend(self.project_roots_setting.iter().map(PathBuf::from));
+        } else {
+            let home = dirs::home_dir().map(|h| h.canonicalize().unwrap_or(h));
+            for workspace in &self.recent_workspaces {
+                if let Some(parent) = workspace.parent() {
+                    // Never scan the whole home directory or a drive just
+                    // because one file happened to sit there.
+                    if home.as_ref().is_some_and(|h| parent == h.as_path()) {
+                        continue;
+                    }
+                    if parent.parent().is_none() {
+                        continue;
+                    }
+                    roots.push(parent.to_path_buf());
+                }
+            }
+            if let Some(home) = home {
+                for name in [
+                    "dev",
+                    "projects",
+                    "code",
+                    "repos",
+                    "source",
+                    "Desktop",
+                    "Documents",
+                ] {
+                    let path = home.join(name);
+                    if path.is_dir() {
+                        roots.push(path);
+                    }
+                }
+            }
+        }
+        roots.retain(|path| path.is_dir());
+        let mut canonical: Vec<PathBuf> = roots
+            .into_iter()
+            .filter_map(|path| path.canonicalize().ok())
+            .collect();
+        canonical.sort();
+        canonical.dedup();
+        // Outer roots cover inner ones; scan each tree once.
+        canonical.sort_by_key(|path| path.components().count());
+        let mut kept: Vec<PathBuf> = Vec::new();
+        for root in canonical {
+            if kept.iter().any(|outer| root.starts_with(outer)) {
+                continue;
+            }
+            kept.push(root);
+        }
+        kept
+    }
+
+    #[cfg(not(test))]
+    fn start_project_scan(&mut self) {
+        if self.project_worker.scanning {
+            return;
+        }
+        let roots = self.project_roots();
+        if roots.is_empty() {
+            return;
+        }
+        self.project_worker.scan(roots);
+        self.projects_scanned_at = Some(Instant::now());
+    }
+
+    #[cfg(test)]
+    fn start_project_scan(&mut self) {}
+
+    /// Refresh the project list in the background when the picker opens and
+    /// the cached scan is old.
+    fn start_project_scan_if_stale(&mut self) {
+        let stale = self
+            .projects_scanned_at
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(300));
+        if stale {
+            self.start_project_scan();
+        }
     }
 
     // ---- command palette ----------------------------------------------------
@@ -2548,7 +2703,6 @@ impl Glyph {
 
     pub(crate) fn start_workspace_for_test(&mut self, root: PathBuf) {
         self.set_workspace(root);
-        self.open_finder();
     }
 
     pub(crate) fn workspace_ready(&self) -> bool {
@@ -2557,6 +2711,11 @@ impl Glyph {
 
     pub(crate) fn workspace_root_path(&self) -> Option<PathBuf> {
         self.workspace_root.clone()
+    }
+
+    pub(crate) fn set_projects_for_test(&mut self, projects: Vec<PathBuf>) {
+        self.projects = projects;
+        self.finder_cache = None;
     }
 
     pub(crate) fn current_path(&self) -> Option<PathBuf> {
@@ -2637,12 +2796,12 @@ impl eframe::App for Glyph {
                 self.search.open_goto();
             }
         }
-        // Open is one overlay for files *and* folders. Ctrl+Shift+O stays as
-        // an alias: same menu, no second concept to learn.
+        // Ctrl+O is the workspace picker; Ctrl+P searches the project's files.
+        // Ctrl+Shift+O stays as an alias for the picker.
         if ui.input_mut(|i| i.consume_key(shift_ctrl, Key::O)) {
-            self.open_finder();
+            self.open_finder(FinderMode::Workspaces);
         } else if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::O)) {
-            self.open_finder();
+            self.open_finder(FinderMode::Workspaces);
         }
         // App-level shortcuts (the editor ignores them via the ctrl guard).
         if ui.input_mut(|i| i.consume_key(shift_ctrl, Key::S)) {
@@ -2659,7 +2818,7 @@ impl eframe::App for Glyph {
             && !ui.input(|i| i.modifiers.shift)
             && ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::P))
         {
-            self.open_finder();
+            self.open_finder(FinderMode::Files);
         }
         // Command palette: checked before the lenient Ctrl+P arm so
         // Ctrl+Shift+P is never swallowed by it.
@@ -2705,6 +2864,11 @@ impl eframe::App for Glyph {
                 }
                 Err(error) => self.workspace_error = Some(error),
             }
+        }
+        if let Some(projects) = self.project_worker.poll() {
+            self.projects = projects;
+            persist_projects_in(self.settings_dir.as_deref(), &self.projects);
+            self.finder_cache = None;
         }
 
         self.update_finder(ui);
@@ -2884,6 +3048,7 @@ fn save_settings(app: &Glyph) {
         theme: app.theme.name.as_str().to_string(),
         font_size: app.theme.font_size,
         file_pilot: app.file_pilot.clone(),
+        project_roots: app.project_roots_setting.clone(),
     };
     if std::fs::create_dir_all(&root).is_err() {
         return;
@@ -2920,6 +3085,33 @@ fn save_session(app: &Glyph) {
     }
     if let Ok(json) = serde_json::to_string_pretty(&session) {
         let _ = fs::save_atomic(&root.join("session.json"), &json);
+    }
+}
+
+fn load_projects_in(settings_dir: Option<&Path>) -> Vec<PathBuf> {
+    let Some(root) = config_root(settings_dir) else {
+        return Vec::new();
+    };
+    let Ok(bytes) = std::fs::read(root.join("projects.json")) else {
+        return Vec::new();
+    };
+    let paths: Vec<String> = serde_json::from_slice(&bytes).unwrap_or_default();
+    paths.into_iter().map(PathBuf::from).collect()
+}
+
+fn persist_projects_in(settings_dir: Option<&Path>, projects: &[PathBuf]) {
+    let Some(root) = config_root(settings_dir) else {
+        return;
+    };
+    if std::fs::create_dir_all(&root).is_err() {
+        return;
+    }
+    let paths: Vec<String> = projects
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    if let Ok(json) = serde_json::to_string_pretty(&paths) {
+        let _ = fs::save_atomic(&root.join("projects.json"), &json);
     }
 }
 

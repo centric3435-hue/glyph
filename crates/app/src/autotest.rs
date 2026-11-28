@@ -234,9 +234,10 @@ fn finder_searches_deep_files_and_opens_without_editing() {
 
     h.state_mut()
         .start_workspace_for_test(workspace.path().to_path_buf());
-    assert!(h.state().finder_open());
-    settle(&mut h, 100);
+    settle(&mut h, 120);
     assert!(h.state().workspace_ready());
+    key(&h, eframe::egui::Key::P, true, false);
+    frames(&mut h, 2);
 
     for c in "main".chars() {
         h.event(eframe::egui::Event::Text(c.to_string()));
@@ -954,9 +955,6 @@ fn session_restore_reopens_workspace_silently() {
     h.state_mut()
         .start_workspace_for_test(workspace.path().to_path_buf());
     settle(&mut h, 100);
-    assert!(h.state().finder_open(), "manual open shows the finder");
-    key(&h, eframe::egui::Key::Escape, false, false);
-    frames(&mut h, 2);
     h.state_mut().save_session_for_test();
     drop(h);
 
@@ -1064,6 +1062,8 @@ fn finder_empty_query_shows_recents_not_a_dump() {
     h.state_mut()
         .start_workspace_for_test(root.path().to_path_buf());
     settle(&mut h, 120);
+    key(&h, eframe::egui::Key::P, true, false);
+    frames(&mut h, 2);
 
     let results = h.state_mut().finder_results();
     assert!(
@@ -1082,27 +1082,44 @@ fn finder_empty_query_shows_recents_not_a_dump() {
 }
 
 #[test]
-fn finder_folder_result_can_become_the_workspace() {
+fn workspace_picker_lists_projects_and_adopts_them() {
     let sample = sample_py();
-    let (mut h, _config) = harness_with_fresh_config(&sample, "finder_ws");
+    let (mut h, _config) = harness_with_fresh_config(&sample, "picker_projects");
     let root = tempfile::Builder::new()
-        .prefix("glyphfinderws")
+        .prefix("glyphpicker")
         .tempdir()
         .unwrap();
-    std::fs::create_dir_all(root.path().join("project")).unwrap();
-    std::fs::write(root.path().join("project/readme.md"), "# hi\n").unwrap();
+    let project = root.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("main.rs"), "fn main() {}\n").unwrap();
+    std::fs::create_dir_all(root.path().join("other")).unwrap();
 
+    // What the background scan would have produced.
     h.state_mut()
-        .start_workspace_for_test(root.path().to_path_buf());
-    settle(&mut h, 150);
+        .set_projects_for_test(vec![project.clone(), root.path().join("other")]);
+
+    key(&h, eframe::egui::Key::O, true, false);
+    frames(&mut h, 2);
+    let results = h.state_mut().finder_results();
+    assert!(
+        results
+            .iter()
+            .any(|r| r.ends_with("glyphpicker") || r.contains("glyphpicker")),
+        "scanned projects listed: {results:?}"
+    );
+    assert!(
+        !results.iter().any(|r| r.ends_with("main.rs")),
+        "workspace picker must not list files: {results:?}"
+    );
+
     h.state_mut().set_finder_query("project");
     frames(&mut h, 2);
-
     let results = h.state_mut().finder_results();
     let index = results
         .iter()
-        .position(|r| r == "project/")
-        .unwrap_or_else(|| panic!("folder row listed: {results:?}"));
+        .position(|r| r.ends_with("project/"))
+        .unwrap_or_else(|| panic!("project row listed: {results:?}"));
+    save_png(&mut h, "workspace_picker");
     for _ in 0..index {
         key(&h, eframe::egui::Key::ArrowDown, false, false);
         h.step();
@@ -1117,7 +1134,50 @@ fn finder_folder_result_can_become_the_workspace() {
             .unwrap()
             .canonicalize()
             .unwrap(),
-        root.path().join("project").canonicalize().unwrap()
+        project.canonicalize().unwrap()
+    );
+}
+
+#[test]
+fn ctrl_o_and_ctrl_p_do_not_mix_files_and_workspaces() {
+    let sample = sample_py();
+    let (mut h, _config) = harness_with_fresh_config(&sample, "picker_separate");
+    let root = tempfile::Builder::new()
+        .prefix("glyphseparate")
+        .tempdir()
+        .unwrap();
+    std::fs::create_dir_all(root.path().join("folder")).unwrap();
+    std::fs::write(root.path().join("main.rs"), "fn main() {}\n").unwrap();
+    h.state_mut()
+        .start_workspace_for_test(root.path().to_path_buf());
+    settle(&mut h, 150);
+
+    // Ctrl+P searches files only.
+    key(&h, eframe::egui::Key::P, true, false);
+    frames(&mut h, 2);
+    h.state_mut().set_finder_query("main");
+    frames(&mut h, 2);
+    let results = h.state_mut().finder_results();
+    assert!(
+        results.iter().any(|r| r == "main.rs"),
+        "file found: {results:?}"
+    );
+    assert!(
+        !results.iter().any(|r| r.ends_with("folder/")),
+        "files mode must not list folders: {results:?}"
+    );
+    key(&h, eframe::egui::Key::Escape, false, false);
+    frames(&mut h, 2);
+
+    // Ctrl+O searches workspaces only.
+    key(&h, eframe::egui::Key::O, true, false);
+    frames(&mut h, 2);
+    h.state_mut().set_finder_query("main");
+    frames(&mut h, 2);
+    let results = h.state_mut().finder_results();
+    assert!(
+        !results.iter().any(|r| r == "main.rs"),
+        "workspace mode must not list files: {results:?}"
     );
 }
 
@@ -1145,34 +1205,6 @@ fn finder_typed_folder_path_sets_workspace() {
 
     key(&h, eframe::egui::Key::Enter, false, false);
     settle(&mut h, 250);
-    assert_eq!(
-        h.state()
-            .workspace_root_path()
-            .unwrap()
-            .canonicalize()
-            .unwrap(),
-        root.path().canonicalize().unwrap()
-    );
-}
-
-#[test]
-fn finder_ctrl_enter_on_file_adopts_its_folder() {
-    let sample = sample_py();
-    let (mut h, _config) = harness_with_fresh_config(&sample, "finder_ctrl_enter");
-    let root = tempfile::Builder::new()
-        .prefix("glyphctrlfolder")
-        .tempdir()
-        .unwrap();
-    std::fs::write(root.path().join("solo.rs"), "fn solo() {}\n").unwrap();
-
-    h.state_mut()
-        .start_workspace_for_test(root.path().to_path_buf());
-    settle(&mut h, 150);
-    h.state_mut().set_finder_query("solo.rs");
-    frames(&mut h, 2);
-    key(&h, eframe::egui::Key::Enter, true, false);
-    settle(&mut h, 250);
-
     assert_eq!(
         h.state()
             .workspace_root_path()

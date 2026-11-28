@@ -6,4 +6,5 @@ pub mod fs;
 pub mod search;
 
 pub mod highlight; // M2
+pub mod projects;
 pub mod workspace; // M3

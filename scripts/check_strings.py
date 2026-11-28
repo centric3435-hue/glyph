@@ -9,10 +9,11 @@ import sys
 from pathlib import Path
 
 NEEDLES = {
-    "finder hint": "Search this project",
-    "finder empty": "No matches in this project",
-    "finder no workspace": "No workspace",
-    "finder workspace tag": "workspace",
+    "file finder": "Search this project",
+    "file finder empty": "No matches in this project",
+    "workspace picker": "Search workspaces",
+    "workspace picker empty": "No projects yet",
+    "workspace tag": "workspace",
 }
 
 CANDIDATES = [
