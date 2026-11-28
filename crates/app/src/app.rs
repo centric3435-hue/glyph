@@ -1137,6 +1137,9 @@ impl Glyph {
             FinderMode::Workspaces => {
                 if q.is_empty() {
                     for workspace in self.recent_workspaces.iter().take(6) {
+                        if !workspace.is_dir() {
+                            continue;
+                        }
                         rows.push(FinderRow::Workspace {
                             display: self.compact_path(workspace),
                             path: workspace.clone(),
@@ -1144,7 +1147,7 @@ impl Glyph {
                         });
                     }
                     for project in self.projects.iter().take(12) {
-                        if self.recent_workspaces.contains(project) {
+                        if !project.is_dir() || self.recent_workspaces.contains(project) {
                             continue;
                         }
                         rows.push(FinderRow::Workspace {
@@ -1155,6 +1158,9 @@ impl Glyph {
                     }
                 } else {
                     for workspace in &self.recent_workspaces {
+                        if !workspace.is_dir() {
+                            continue;
+                        }
                         let display = self.compact_path(workspace);
                         if let Some(score) = glyph_core::workspace::fuzzy_score(&display, &q) {
                             rows.push(FinderRow::Workspace {
@@ -1165,6 +1171,9 @@ impl Glyph {
                         }
                     }
                     for project in &self.projects {
+                        if !project.is_dir() {
+                            continue;
+                        }
                         let display = self.compact_path(project);
                         if let Some(score) = glyph_core::workspace::fuzzy_score(&display, &q) {
                             rows.push(FinderRow::Workspace {
