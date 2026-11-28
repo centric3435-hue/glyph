@@ -9,10 +9,26 @@ use crate::terminal::TerminalState;
 use crate::theme::ThemeName;
 use egui_kittest::Harness;
 use glyph_core::highlight::Style;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const ARTIFACTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/autotest");
+
+/// Minimal native dropped-file for exercising eframe's raw-input path in a
+/// headless test (the real backend uses an identical, private type).
+#[derive(Debug)]
+struct TestDroppedFile(PathBuf);
+
+impl eframe::egui::DroppedFile for TestDroppedFile {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        std::fs::read(&self.0).map_err(|error| error.to_string())
+    }
+}
 
 /// A small python sample whose line numbers are stable and meaningful.
 /// Line indices (0-based) used by tests:
@@ -1109,6 +1125,186 @@ fn file_finder_lists_workspace_files_immediately() {
         !results.iter().any(|r| r == "main.py"),
         "typing narrows the list: {results:?}"
     );
+}
+
+#[test]
+fn ctrl_p_refreshes_the_workspace_after_external_creation() {
+    let sample = sample_py();
+    let (mut h, _config) = harness_with_fresh_config(&sample, "finder_refresh");
+    let root = tempfile::Builder::new()
+        .prefix("glyphrefresh")
+        .tempdir()
+        .unwrap();
+    std::fs::write(root.path().join("existing.py"), "x = 1\n").unwrap();
+    h.state_mut()
+        .start_workspace_for_test(root.path().to_path_buf());
+    settle(&mut h, 400);
+
+    key(&h, eframe::egui::Key::P, true, false);
+    frames(&mut h, 2);
+    let results = h.state_mut().finder_results();
+    assert!(
+        results.iter().any(|row| row == "existing.py"),
+        "initial workspace file listed: {results:?}"
+    );
+    key(&h, eframe::egui::Key::Escape, false, false);
+    frames(&mut h, 2);
+
+    // Something creates a file outside the editor while it runs.
+    std::fs::write(root.path().join("fresh.py"), "y = 2\n").unwrap();
+    // Let the short refresh debounce expire, then just open Ctrl+P again.
+    settle(&mut h, 600);
+    key(&h, eframe::egui::Key::P, true, false);
+    settle(&mut h, 500);
+
+    let results = h.state_mut().finder_results();
+    assert!(
+        results.iter().any(|row| row == "fresh.py"),
+        "Ctrl+P should pick up files created after the last scan: {results:?}"
+    );
+    save_png(&mut h, "finder_refreshed");
+}
+
+#[test]
+fn dropping_a_folder_opens_it_as_the_workspace() {
+    let sample = sample_py();
+    let (mut h, _config) = harness_with_fresh_config(&sample, "drop_folder");
+    let root = tempfile::Builder::new()
+        .prefix("glyphdropfolder")
+        .tempdir()
+        .unwrap();
+    std::fs::write(root.path().join("main.py"), "print('dropped')\n").unwrap();
+    let expected_root = root.path().canonicalize().unwrap();
+    let expected_file = expected_root.join("main.py");
+
+    h.state_mut()
+        .drop_paths_for_test(vec![root.path().to_path_buf()]);
+    settle(&mut h, 500);
+
+    assert_eq!(
+        h.state().workspace_root_path().unwrap(),
+        expected_root,
+        "dropped folder became the workspace"
+    );
+    assert_eq!(
+        h.state().current_path().unwrap(),
+        expected_file,
+        "a file inside the dropped folder opened automatically"
+    );
+
+    key(&h, eframe::egui::Key::P, true, false);
+    frames(&mut h, 2);
+    let results = h.state_mut().finder_results();
+    assert!(
+        results.iter().any(|row| row == "main.py"),
+        "the dropped workspace is searchable immediately: {results:?}"
+    );
+}
+
+#[test]
+fn dropping_a_file_opens_it_and_draws_the_hover_pill() {
+    let sample = sample_py();
+    let (mut h, _config) = harness_with_fresh_config(&sample, "drop_file");
+    let root = tempfile::Builder::new()
+        .prefix("glyphdropfile")
+        .tempdir()
+        .unwrap();
+    let dropped = root.path().join("dropped.py");
+    std::fs::write(&dropped, "print('hello')\n").unwrap();
+    let expected = dropped.canonicalize().unwrap();
+
+    h.state_mut().set_drop_hover_for_test(Some(dropped.clone()));
+    frames(&mut h, 2);
+    save_png(&mut h, "drop_hover");
+    h.state_mut().set_drop_hover_for_test(None);
+
+    h.state_mut().drop_paths_for_test(vec![dropped]);
+    settle(&mut h, 350);
+
+    assert_eq!(
+        h.state().current_path().unwrap(),
+        expected,
+        "dropped file opened"
+    );
+    assert_eq!(
+        h.state().workspace_root_path().unwrap(),
+        root.path().canonicalize().unwrap(),
+        "an external file adopts its folder as the workspace"
+    );
+}
+
+#[test]
+fn native_raw_dropped_file_opens_and_hover_paints() {
+    let sample = sample_py();
+    let (mut h, _config) = harness_with_fresh_config(&sample, "native_drop");
+    let root = tempfile::Builder::new()
+        .prefix("glyphnativedrop")
+        .tempdir()
+        .unwrap();
+    let dropped = root.path().join("native.py");
+    std::fs::write(&dropped, "print('native')\n").unwrap();
+    let expected = dropped.canonicalize().unwrap();
+
+    // This is exactly the data eframe/winit hands the app on Windows.
+    h.input_mut().hovered_files.push(eframe::egui::HoveredFile {
+        path: Some(dropped.clone()),
+        ..Default::default()
+    });
+    h.step();
+    assert_eq!(
+        h.state().drop_hover_path_for_test(),
+        Some(dropped.clone()),
+        "native hover reached the drop overlay"
+    );
+    h.input_mut().hovered_files.clear();
+    h.step();
+
+    h.input_mut()
+        .dropped_files
+        .push(Arc::new(TestDroppedFile(dropped)));
+    settle(&mut h, 350);
+
+    assert_eq!(
+        h.state().current_path().unwrap(),
+        expected,
+        "raw native drop opened the file"
+    );
+}
+
+#[test]
+fn ctrl_p_finds_files_in_a_workspace_with_no_four_type_files() {
+    let sample = sample_py();
+    let (mut h, _config) = harness_with_fresh_config(&sample, "finder_rust_workspace");
+    let root = tempfile::Builder::new()
+        .prefix("glyphrustws")
+        .tempdir()
+        .unwrap();
+    std::fs::write(root.path().join("main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(root.path().join("lib.rs"), "pub fn lib() {}\n").unwrap();
+    h.state_mut()
+        .start_workspace_for_test(root.path().to_path_buf());
+    settle(&mut h, 400);
+
+    key(&h, eframe::egui::Key::P, true, false);
+    frames(&mut h, 2);
+    let results = h.state_mut().finder_results();
+    assert!(
+        results.iter().any(|row| row == "main.rs"),
+        "a Rust workspace must not look empty in Ctrl+P: {results:?}"
+    );
+    assert!(
+        results.iter().any(|row| row == "lib.rs"),
+        "all indexed files are browsable when none of the four types exist: {results:?}"
+    );
+
+    h.state_mut().set_finder_query("main");
+    frames(&mut h, 2);
+    let results = h.state_mut().finder_results();
+    assert!(
+        results.iter().any(|row| row == "main.rs"),
+        "search falls back to the full workspace index: {results:?}"
+    );
+    save_png(&mut h, "finder_rust_workspace");
 }
 
 #[test]

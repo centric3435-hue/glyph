@@ -20,6 +20,8 @@ NEEDLES = {
     "problems clean": "No problems found",
     "terminal command": "Toggle terminal",
     "terminal exited": "Shell exited",
+    "drop overlay": "Drop to open",
+    "workspace refreshing": "Refreshing workspace",
 }
 
 CANDIDATES = [

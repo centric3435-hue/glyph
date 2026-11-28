@@ -36,6 +36,14 @@ const WS_SEARCH_MAX_MATCHES: usize = 200;
 const WS_SEARCH_MAX_FILE: u64 = 2 * 1024 * 1024;
 const WS_SEARCH_DEBOUNCE: Duration = Duration::from_millis(200);
 const OVERLAY_ANIM: f32 = 0.12; // seconds; soft fade + slide
+/// How often the all-drive Ctrl+O cache may be rebuilt in the background.
+/// The cached results stay visible during a refresh.
+const GLOBAL_INDEX_MAX_AGE: Duration = Duration::from_secs(2 * 60);
+/// Project folders can appear or disappear at any moment; refresh the
+/// (cheap, depth-bounded) project scan when a picker opens.
+const PROJECT_SCAN_MAX_AGE: Duration = Duration::from_secs(2);
+/// Don't queue a workspace rescan for every repeated keystroke around Ctrl+P.
+const WORKSPACE_REFRESH_GAP: Duration = Duration::from_millis(500);
 
 /// Three deliberate type sizes — no fiddly 27-step zoom. Large is the
 /// default: code should feel comfortable, not cramped.
@@ -889,6 +897,7 @@ pub struct Glyph {
     workspace_worker: WorkspaceWorker,
     workspace: Option<WorkspaceIndex>,
     workspace_root: Option<PathBuf>,
+    workspace_refreshed_at: Option<Instant>,
     project_worker: ProjectWorker,
     /// Project roots discovered by the background scan, cached on disk.
     projects: Vec<PathBuf>,
@@ -922,6 +931,11 @@ pub struct Glyph {
     terminal_focus: bool,
     terminal_height: f32,
     terminal_shell: Option<Vec<String>>,
+    /// The item currently hovering over the window during a native drag.
+    drop_hover: Option<PathBuf>,
+    /// Pins the hover pill in UI tests (native drag events are not synthetic).
+    #[cfg(test)]
+    drop_hover_for_test: Option<PathBuf>,
     /// Test override for where settings/recent live (None → user config dir).
     settings_dir: Option<PathBuf>,
     error: Option<String>,
@@ -973,6 +987,7 @@ impl Glyph {
             workspace_worker: WorkspaceWorker::new(),
             workspace: None,
             workspace_root: None,
+            workspace_refreshed_at: None,
             project_worker: ProjectWorker::new(),
             projects: load_projects_in(settings_dir.as_deref()),
             projects_scanned_at: None,
@@ -1001,6 +1016,9 @@ impl Glyph {
             terminal_focus: false,
             terminal_height: 320.0,
             terminal_shell: settings.terminal_shell.clone(),
+            drop_hover: None,
+            #[cfg(test)]
+            drop_hover_for_test: None,
             settings_dir: settings_dir.clone(),
             error,
         };
@@ -1151,6 +1169,14 @@ impl Glyph {
         self.finder.focus = true;
         self.finder.scroll_to_selected = false;
         self.finder_cache = None;
+        if matches!(
+            mode,
+            FinderMode::Files | FinderMode::Global | FinderMode::Recent
+        ) {
+            // New files/folders should be visible even if the app has been
+            // running for hours. The scan is background; old rows stay.
+            self.refresh_workspace(false);
+        }
         if matches!(mode, FinderMode::Global | FinderMode::Recent) {
             self.start_project_scan_if_stale();
         }
@@ -1243,6 +1269,127 @@ impl Glyph {
         self.open_file(path);
     }
 
+    /// Native drag-and-drop from Explorer, File Pilot, or anywhere else that
+    /// provides a filesystem path.
+    fn handle_native_drops(&mut self, ctx: &egui::Context) {
+        let (hovered, dropped) = ctx.input(|input| {
+            let hovered = input
+                .raw
+                .hovered_files
+                .iter()
+                .find_map(|file| file.path.clone());
+            let dropped = input
+                .raw
+                .dropped_files
+                .iter()
+                .map(|file| file.path().to_path_buf())
+                .collect::<Vec<_>>();
+            (hovered, dropped)
+        });
+        self.drop_hover = hovered;
+        if dropped.is_empty() {
+            return;
+        }
+        self.handle_drop_paths(dropped);
+    }
+
+    fn handle_drop_paths(&mut self, paths: Vec<PathBuf>) {
+        // One action at a time: a folder is the strongest signal (open it as
+        // the workspace), otherwise the first real file.
+        let mut file = None;
+        let mut folder = None;
+        for path in paths {
+            if path.is_dir() {
+                folder = Some(path);
+                break;
+            }
+            if path.is_file() && file.is_none() {
+                file = Some(path);
+            }
+        }
+        let Some((path, is_dir)) = folder
+            .map(|p| (p, true))
+            .or_else(|| file.map(|p| (p, false)))
+        else {
+            self.error = Some("dropped item no longer exists".to_string());
+            return;
+        };
+
+        self.drop_hover = None;
+        self.finder.open = false;
+        self.palette.open = false;
+        self.save_as.open = false;
+        self.search.close_all();
+        self.close_problems();
+        self.terminal_focus = false;
+        self.error = None;
+
+        if is_dir {
+            self.set_workspace(path);
+        } else {
+            self.open_global_file(path);
+        }
+    }
+
+    #[cfg(test)]
+    fn displayed_drop_hover(&self) -> Option<&PathBuf> {
+        self.drop_hover_for_test
+            .as_ref()
+            .or(self.drop_hover.as_ref())
+    }
+
+    #[cfg(not(test))]
+    fn displayed_drop_hover(&self) -> Option<&PathBuf> {
+        self.drop_hover.as_ref()
+    }
+
+    fn show_drop_overlay(&self, ctx: &egui::Context) {
+        let Some(path) = self.displayed_drop_hover() else {
+            return;
+        };
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| clean_path_display(path));
+        let name = fit_head(&name, 52);
+        let label = if path.is_dir() {
+            format!("Drop to open workspace · {name}")
+        } else {
+            format!("Drop to open · {name}")
+        };
+
+        // A single hairline around the whole window — no dimming, no layout
+        // shift, and the editor stays readable underneath.
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::unique("glyph-drop-border"),
+        ));
+        painter.rect_stroke(
+            ctx.content_rect().shrink(1.0),
+            0.0,
+            egui::Stroke::new(1.0, self.theme.accent),
+            egui::StrokeKind::Inside,
+        );
+
+        egui::Area::new(egui::Id::unique("glyph-drop-pill"))
+            .order(egui::Order::Tooltip)
+            .anchor(egui::Align2::CENTER_TOP, [0.0, 42.0])
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(self.theme.bg)
+                    .stroke(egui::Stroke::new(1.0, self.theme.hairline))
+                    .corner_radius(8)
+                    .inner_margin(egui::Margin::symmetric(14, 8))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(label)
+                                .font(egui::FontId::monospace(12.0))
+                                .color(self.theme.fg),
+                        );
+                    });
+            });
+    }
+
     /// Rows for the current mode and query, cached per query.
     ///
     /// Ctrl+P: files in the chosen workspace only.
@@ -1264,11 +1411,18 @@ impl Glyph {
         match mode {
             FinderMode::Files => {
                 if let Some(index) = self.workspace.as_ref() {
+                    // The calm default is the four types the picker promises.
+                    // A workspace with none of them (a Rust/JS project, a new
+                    // scaffold) must not look empty, so fall back to the full
+                    // workspace index for browsing and for searches that find
+                    // nothing in the four types.
+                    let has_search_files =
+                        index.files().iter().any(|file| is_search_path(&file.path));
                     if q.is_empty() {
                         // No search needed: show the workspace's files,
                         // alphabetically, restricted to the four types.
                         for file in index.files() {
-                            if !is_search_path(&file.path) {
+                            if has_search_files && !is_search_path(&file.path) {
                                 continue;
                             }
                             rows.push(FinderRow::File {
@@ -1284,13 +1438,23 @@ impl Glyph {
                         // Score only the four supported types; ranking every
                         // Rust/JS file first and filtering afterwards could
                         // hide the result the user wanted.
-                        for found in index.search_filtered(
+                        let mut found = index.search_filtered(
                             &q,
                             &self.recent,
                             unix_now(),
                             FINDER_LIMIT,
                             |file| is_search_path(&file.path),
-                        ) {
+                        );
+                        if found.is_empty() {
+                            found = index.search_filtered(
+                                &q,
+                                &self.recent,
+                                unix_now(),
+                                FINDER_LIMIT,
+                                |_| true,
+                            );
+                        }
+                        for found in found {
                             rows.push(FinderRow::File {
                                 display: found.display,
                                 path: found.path,
@@ -1546,6 +1710,8 @@ impl Glyph {
         self.finder.focus = false;
         let mode = self.finder.mode;
         let indexing = self.workspace_root.is_some() && self.workspace.is_none();
+        let refreshing_workspace =
+            mode == FinderMode::Files && self.workspace.is_some() && self.workspace_worker.scanning;
         let has_workspace = self.workspace_root.is_some();
         let global_busy = self.index_worker.busy;
         let global_progress = self.index_worker.progress;
@@ -1622,6 +1788,13 @@ impl Glyph {
                 if indexing && mode == FinderMode::Files {
                     ui.label(
                         egui::RichText::new("Indexing workspace…")
+                            .font(egui::FontId::monospace(11.0))
+                            .color(theme.muted),
+                    );
+                    ui.add_space(4.0);
+                } else if refreshing_workspace {
+                    ui.label(
+                        egui::RichText::new("Refreshing workspace…")
                             .font(egui::FontId::monospace(11.0))
                             .color(theme.muted),
                     );
@@ -1790,9 +1963,10 @@ impl Glyph {
             .path()
             .is_some_and(|path| path.starts_with(&root));
         // Re-choosing the workspace you're already in should not restart the
-        // scan — but if the open buffer belongs elsewhere, still honour the
-        // "open a file here" promise.
+        // scan from scratch — but it must notice files created since the last
+        // index, and still honour the "open a file here" promise.
         if self.workspace_root.as_ref() == Some(&root) && self.workspace.is_some() {
+            self.refresh_workspace(true);
             if auto_open && !inside {
                 let target = self
                     .most_recent_file_under(&root)
@@ -1805,6 +1979,7 @@ impl Glyph {
         }
         self.workspace_root = Some(root.clone());
         self.workspace = None;
+        self.workspace_refreshed_at = Some(Instant::now());
         self.workspace_error = None;
         self.workspace_worker.scan(root.clone());
         self.record_workspace(root.clone());
@@ -1925,12 +2100,12 @@ impl Glyph {
     #[cfg(test)]
     fn start_project_scan(&mut self) {}
 
-    /// Refresh the project list in the background when the picker opens and
-    /// the cached scan is old.
+    /// Refresh the project list when the picker opens. Five minutes was long
+    /// enough that a newly created project visibly failed to appear.
     fn start_project_scan_if_stale(&mut self) {
         let stale = self
             .projects_scanned_at
-            .is_none_or(|at| at.elapsed() >= Duration::from_secs(300));
+            .is_none_or(|at| at.elapsed() >= PROJECT_SCAN_MAX_AGE);
         if stale {
             self.start_project_scan();
         }
@@ -1943,8 +2118,7 @@ impl Glyph {
     #[cfg(not(test))]
     fn start_global_index(&mut self) {
         if let Some(cache) = self.file_index_cache() {
-            self.index_worker
-                .start(cache, Duration::from_secs(6 * 60 * 60));
+            self.index_worker.start(cache, GLOBAL_INDEX_MAX_AGE);
             self.index_checked_at = Some(Instant::now());
         }
     }
@@ -1957,7 +2131,7 @@ impl Glyph {
     fn ensure_global_index_fresh(&mut self) {
         let stale = self
             .index_checked_at
-            .is_none_or(|at| at.elapsed() >= Duration::from_secs(6 * 60 * 60));
+            .is_none_or(|at| at.elapsed() >= GLOBAL_INDEX_MAX_AGE);
         if stale && !self.index_worker.busy {
             if let Some(cache) = self.file_index_cache() {
                 self.index_worker.rescan(cache);
@@ -1979,16 +2153,26 @@ impl Glyph {
         }
     }
 
-    /// Pick up files created outside the editor without re-choosing the
-    /// workspace (the picker short-circuits the same root).
-    fn rescan_workspace(&mut self) {
+    /// Pick up files created outside the editor without making the finder
+    /// flash empty. The old index stays visible until the fresh one lands.
+    fn refresh_workspace(&mut self, force: bool) {
         let Some(root) = self.workspace_root.clone() else {
             return;
         };
-        self.workspace = None;
+        if !force
+            && self
+                .workspace_refreshed_at
+                .is_some_and(|at| at.elapsed() < WORKSPACE_REFRESH_GAP)
+        {
+            return;
+        }
+        self.workspace_refreshed_at = Some(Instant::now());
         self.workspace_error = None;
         self.workspace_worker.scan(root);
-        self.finder_cache = None;
+    }
+
+    fn rescan_workspace(&mut self) {
+        self.refresh_workspace(true);
     }
 
     // ---- command palette ----------------------------------------------------
@@ -3574,6 +3758,18 @@ impl Glyph {
     pub(crate) fn open_file_for_test(&mut self, path: PathBuf) {
         self.open_file(path);
     }
+
+    pub(crate) fn drop_paths_for_test(&mut self, paths: Vec<PathBuf>) {
+        self.handle_drop_paths(paths);
+    }
+
+    pub(crate) fn set_drop_hover_for_test(&mut self, path: Option<PathBuf>) {
+        self.drop_hover_for_test = path;
+    }
+
+    pub(crate) fn drop_hover_path_for_test(&self) -> Option<PathBuf> {
+        self.drop_hover.clone()
+    }
 }
 
 impl eframe::App for Glyph {
@@ -3592,6 +3788,7 @@ impl eframe::App for Glyph {
                 terminal.poll();
             }
         }
+        self.handle_native_drops(ui.ctx());
 
         // Theme & font-size controls. `+` is Shift+= on most layouts, so
         // accept both for zoom-in, and plain/shifted `-` for zoom-out.
@@ -3740,8 +3937,7 @@ impl eframe::App for Glyph {
                     }
                     self.workspace = Some(index);
                     self.workspace_error = None;
-                    self.finder.selected = 0;
-                    // Fresh index — any cached file results are stale.
+                    // Fresh index - any cached file results are stale.
                     self.finder_cache = None;
                     self.palette_cache = None;
                     if let Some(path) = auto_path {
@@ -3893,6 +4089,7 @@ impl eframe::App for Glyph {
         self.show_finder(ui.ctx());
         self.show_problems(ui.ctx());
         self.show_save_as(ui.ctx());
+        self.show_drop_overlay(ui.ctx());
 
         // Alt+F4 / taskbar close: never lose the last keystrokes.
         if ui.ctx().input(|i| i.viewport().close_requested()) {

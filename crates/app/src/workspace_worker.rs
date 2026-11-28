@@ -8,6 +8,8 @@ pub struct WorkspaceWorker {
     tx: Sender<(u64, PathBuf)>,
     rx: Receiver<(u64, Result<WorkspaceIndex, String>)>,
     generation: u64,
+    /// True while a scan is queued or running.
+    pub scanning: bool,
 }
 
 impl WorkspaceWorker {
@@ -34,11 +36,13 @@ impl WorkspaceWorker {
             tx,
             rx,
             generation: 0,
+            scanning: false,
         }
     }
 
     pub fn scan(&mut self, root: PathBuf) {
         self.generation = self.generation.wrapping_add(1);
+        self.scanning = true;
         let _ = self.tx.send((self.generation, root));
     }
 
@@ -48,6 +52,9 @@ impl WorkspaceWorker {
             if generation == self.generation {
                 latest = Some(result);
             }
+        }
+        if latest.is_some() {
+            self.scanning = false;
         }
         latest
     }

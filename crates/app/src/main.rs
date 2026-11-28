@@ -38,6 +38,9 @@ fn main() -> eframe::Result<()> {
         // No title bar: the editor is the window. A 9px strip at the top
         // drags it; double-click maximises; Ctrl+Q quits.
         .with_decorations(false)
+        // Native Explorer/OLE drag-and-drop delivers real filesystem paths.
+        // Explicit here so a future default change cannot silently break it.
+        .with_drag_and_drop(true)
         .with_title("glyph");
     if let Some(icon) = load_icon() {
         viewport = viewport.with_icon(icon);
