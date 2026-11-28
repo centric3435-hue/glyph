@@ -1,5 +1,5 @@
-# The UI tests each spin up a real eframe/wgpu harness. Running all of them
-# at once (one per core) can exhaust GPU contexts and crash the test process,
-# so cap the test harness's thread count.
+# The UI tests each spin up a real eframe/wgpu harness. Running several at
+# once periodically crashes the GPU driver (STATUS_ACCESS_VIOLATION), so the
+# suite runs one harness at a time.
 [env]
-RUST_TEST_THREADS = "4"
+RUST_TEST_THREADS = "1"

@@ -937,7 +937,7 @@ fn session_restore_reopens_file_and_caret() {
     h2.set_pixels_per_point(1.0);
     settle(&mut h2, 100);
 
-    let expected = file.clone();
+    let expected = file.canonicalize().unwrap();
     assert_eq!(
         h2.state().current_path().unwrap(),
         expected,

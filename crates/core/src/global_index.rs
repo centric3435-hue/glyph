@@ -486,6 +486,17 @@ mod tests {
     }
 
     #[test]
+    fn ensure_file_dedupes_and_filters() {
+        let mut index = GlobalIndex::default();
+        let py = PathBuf::from(r"C:\work\a.py");
+        index.ensure_file(&py);
+        index.ensure_file(&py);
+        assert_eq!(index.len(), 1);
+        index.ensure_file(&PathBuf::from(r"C:\work\a.rs"));
+        assert_eq!(index.len(), 1, "only the four extensions are indexed");
+    }
+
+    #[test]
     fn cache_roundtrip() {
         let index = GlobalIndex::from_paths([
             PathBuf::from(r"C:\a\one.txt"),

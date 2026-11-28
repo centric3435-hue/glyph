@@ -1025,6 +1025,7 @@ impl Glyph {
     }
 
     fn open_file(&mut self, path: PathBuf) {
+        let path = path.canonicalize().unwrap_or(path);
         if self.buffer.path() == Some(path.as_path()) {
             return;
         }
@@ -2799,6 +2800,7 @@ impl Glyph {
     fn finish_save(&mut self, path: PathBuf, result: std::io::Result<()>) {
         match result {
             Ok(()) => {
+                let path = path.canonicalize().unwrap_or(path);
                 self.buffer.set_path(Some(path.clone()));
                 self.buffer.set_clean();
                 self.error = None;
