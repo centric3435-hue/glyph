@@ -5,6 +5,7 @@
 //! Every bug reported in manual testing becomes a test here.
 
 use crate::app::Glyph;
+use crate::terminal::TerminalState;
 use crate::theme::ThemeName;
 use egui_kittest::Harness;
 use glyph_core::highlight::Style;
@@ -878,7 +879,7 @@ fn palette_lists_commands_and_files() {
     );
 
     // Query for a command; query text must never touch the editor.
-    for c in "toggle".chars() {
+    for c in "theme".chars() {
         h.event(eframe::egui::Event::Text(c.to_string()));
         h.step();
     }
@@ -1571,6 +1572,73 @@ fn check_current_file_shows_syntax_problems_on_demand() {
     key(&h, eframe::egui::Key::Escape, false, false);
     frames(&mut h, 2);
     assert!(!h.state().problems_open());
+}
+
+#[test]
+fn terminal_drawer_renders_and_takes_input() {
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "terminal_drawer");
+    h.state_mut()
+        .set_terminal_for_test(TerminalState::mock(12, 60));
+    h.state_mut().feed_terminal_for_test(b"library-system> ");
+    frames(&mut h, 2);
+    save_png(&mut h, "terminal");
+
+    type_text(&h, "dir");
+    key(&h, eframe::egui::Key::Enter, false, false);
+    frames(&mut h, 2);
+    let captured = h.state().terminal_captured();
+    assert!(
+        captured.windows(3).any(|window| window == b"dir"),
+        "typed text reached the shell: {captured:?}"
+    );
+    assert_eq!(captured.last(), Some(&b'\r'), "Enter sent CR");
+
+    key(&h, eframe::egui::Key::Backtick, true, false);
+    frames(&mut h, 2);
+    assert!(!h.state().terminal_open(), "Ctrl+` hides the drawer");
+}
+
+#[test]
+#[ignore = "spawns a real PowerShell"]
+fn real_terminal_drawer_shows_a_prompt() {
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "terminal_real");
+    let cwd = std::env::current_dir().unwrap();
+    let terminal = TerminalState::spawn(&cwd, None, 14, 80, eframe::egui::Context::default())
+        .expect("spawn powershell");
+    h.state_mut().set_terminal_for_test(terminal);
+
+    let start = Instant::now();
+    let mut contents = String::new();
+    while start.elapsed() < Duration::from_secs(15) {
+        h.step();
+        std::thread::sleep(Duration::from_millis(30));
+        contents = h.state().terminal_contents_for_test();
+        if contents.contains('>') {
+            break;
+        }
+    }
+    assert!(contents.contains('>'), "terminal prompt: {contents:?}");
+    save_png(&mut h, "terminal_real");
+
+    // Type a real command through the app's terminal input path.
+    type_text(&h, "echo glyph-term-ok");
+    key(&h, eframe::egui::Key::Enter, false, false);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(15) {
+        h.step();
+        std::thread::sleep(Duration::from_millis(30));
+        contents = h.state().terminal_contents_for_test();
+        if contents.matches("glyph-term-ok").count() >= 2 {
+            break;
+        }
+    }
+    assert!(
+        contents.matches("glyph-term-ok").count() >= 2,
+        "command echoed and produced output: {contents:?}"
+    );
+    save_png(&mut h, "terminal_real_command");
 }
 
 #[test]

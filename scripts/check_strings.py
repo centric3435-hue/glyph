@@ -18,6 +18,8 @@ NEEDLES = {
     "workspace tag": "workspace",
     "problems command": "Check current file",
     "problems clean": "No problems found",
+    "terminal command": "Toggle terminal",
+    "terminal exited": "Shell exited",
 }
 
 CANDIDATES = [

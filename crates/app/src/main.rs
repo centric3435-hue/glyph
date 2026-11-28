@@ -10,6 +10,7 @@ mod highlight_worker;
 mod index_worker;
 mod project_worker;
 mod save_worker;
+mod terminal;
 mod theme;
 mod workspace_worker;
 

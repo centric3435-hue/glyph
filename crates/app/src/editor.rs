@@ -403,11 +403,15 @@ pub fn show(
     );
 
     let _ = !edits.is_empty();
-    Interaction { edits }
+    Interaction {
+        edits,
+        clicked: response.clicked() || response.drag_started(),
+    }
 }
 
 pub struct Interaction {
     pub edits: EditLog,
+    pub clicked: bool,
 }
 
 /// Append-only debug log — catches caret anomalies in release builds where

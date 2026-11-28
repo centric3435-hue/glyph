@@ -6,6 +6,7 @@ use crate::highlight_worker::HighlightHandle;
 use crate::index_worker::{IndexEvent, IndexWorker};
 use crate::project_worker::ProjectWorker;
 use crate::save_worker::SaveHandle;
+use crate::terminal::TerminalState;
 use crate::theme::{Theme, ThemeName};
 use crate::workspace_worker::WorkspaceWorker;
 use eframe::egui::{self, Color32, Key, Modifiers, TextEdit};
@@ -83,6 +84,9 @@ struct Settings {
     /// program plus arguments; `{file}` is replaced with the current path.
     #[serde(default)]
     check_commands: HashMap<String, Vec<String>>,
+    /// Optional terminal shell override (program plus arguments).
+    #[serde(default)]
+    terminal_shell: Option<Vec<String>>,
 }
 
 impl Default for Settings {
@@ -93,6 +97,7 @@ impl Default for Settings {
             file_pilot: None,
             project_roots: Vec::new(),
             check_commands: HashMap::new(),
+            terminal_shell: None,
         }
     }
 }
@@ -345,6 +350,16 @@ fn command_list() -> &'static [CommandDef] {
                 label: "Check current file",
                 shortcut: "Ctrl+Shift+E",
                 run: |glyph, _ctx| glyph.check_current_file(),
+            },
+            CommandDef {
+                label: "Toggle terminal",
+                shortcut: "Ctrl+`",
+                run: |glyph, ctx| glyph.toggle_terminal(ctx),
+            },
+            CommandDef {
+                label: "Restart terminal",
+                shortcut: "",
+                run: |glyph, ctx| glyph.restart_terminal(ctx),
             },
             CommandDef {
                 label: "Replace",
@@ -902,6 +917,11 @@ pub struct Glyph {
     check_seq: u64,
     check_commands: HashMap<String, Vec<String>>,
     problems: ProblemsState,
+    terminal: Option<TerminalState>,
+    terminal_open: bool,
+    terminal_focus: bool,
+    terminal_height: f32,
+    terminal_shell: Option<Vec<String>>,
     /// Test override for where settings/recent live (None → user config dir).
     settings_dir: Option<PathBuf>,
     error: Option<String>,
@@ -976,6 +996,11 @@ impl Glyph {
             check_seq: 0,
             check_commands: settings.check_commands.clone(),
             problems: ProblemsState::default(),
+            terminal: None,
+            terminal_open: false,
+            terminal_focus: false,
+            terminal_height: 320.0,
+            terminal_shell: settings.terminal_shell.clone(),
             settings_dir: settings_dir.clone(),
             error,
         };
@@ -1754,6 +1779,11 @@ impl Glyph {
 
     fn apply_workspace(&mut self, root: PathBuf, auto_open: bool) {
         self.close_problems();
+        if !self.terminal_open {
+            // A hidden terminal belongs to the old workspace; the next open
+            // should start in the newly chosen one.
+            self.terminal = None;
+        }
         let root = root.canonicalize().unwrap_or(root);
         let inside = self
             .buffer
@@ -3062,6 +3092,129 @@ impl Glyph {
         }
     }
 
+    /// Ctrl+`: show or hide the terminal drawer; the shell process is kept
+    /// alive while hidden.
+    fn toggle_terminal(&mut self, ctx: &egui::Context) {
+        if self.terminal_open {
+            self.terminal_open = false;
+            self.terminal_focus = false;
+            return;
+        }
+        self.search.close_all();
+        self.palette.open = false;
+        self.finder.open = false;
+        self.save_as.open = false;
+        self.close_problems();
+        if self.terminal.as_ref().is_some_and(TerminalState::exited) {
+            self.terminal = None;
+        }
+        if self.terminal.is_none() {
+            self.spawn_terminal(ctx);
+        }
+        self.terminal_open = self.terminal.is_some();
+        self.terminal_focus = self.terminal_open;
+    }
+
+    fn spawn_terminal(&mut self, ctx: &egui::Context) {
+        let cwd = PathBuf::from(clean_path_display(&self.browse_root()));
+        match TerminalState::spawn(&cwd, self.terminal_shell.clone(), 24, 80, ctx.clone()) {
+            Ok(terminal) => {
+                self.terminal = Some(terminal);
+                self.error = None;
+            }
+            Err(error) => {
+                self.terminal = None;
+                self.error = Some(format!("terminal: {error}"));
+            }
+        }
+    }
+
+    fn restart_terminal(&mut self, ctx: &egui::Context) {
+        self.search.close_all();
+        self.palette.open = false;
+        self.finder.open = false;
+        self.save_as.open = false;
+        self.close_problems();
+        self.terminal = None;
+        self.spawn_terminal(ctx);
+        self.terminal_open = self.terminal.is_some();
+        self.terminal_focus = self.terminal_open;
+    }
+
+    fn handle_terminal_input(&mut self, ui: &mut egui::Ui) {
+        if !self.terminal_open || !self.terminal_focus {
+            return;
+        }
+        if let Some(terminal) = self.terminal.as_mut() {
+            terminal.handle_input(ui);
+        }
+    }
+
+    fn terminal_panel(&mut self, ui: &mut egui::Ui) {
+        if !self.terminal_open {
+            return;
+        }
+        let max_height = (ui.available_height() - 120.0).max(120.0);
+        self.terminal_height = self.terminal_height.clamp(120.0, max_height);
+        let theme = self.theme.clone();
+        let focused = self.terminal_focus;
+        let mut clicked = false;
+
+        egui::Panel::bottom("glyph-terminal")
+            .exact_size(self.terminal_height)
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE.fill(theme.bg))
+            .show(ui, |ui| {
+                let (handle_rect, response) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 7.0),
+                    egui::Sense::drag(),
+                );
+                if response.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                }
+                if response.dragged() {
+                    self.terminal_height =
+                        (self.terminal_height - response.drag_delta().y).clamp(120.0, max_height);
+                }
+                ui.painter().hline(
+                    handle_rect.x_range(),
+                    handle_rect.center().y,
+                    egui::Stroke::new(
+                        1.0,
+                        if focused {
+                            theme.accent
+                        } else {
+                            theme.hairline
+                        },
+                    ),
+                );
+
+                if self.terminal.as_ref().is_some_and(TerminalState::exited) {
+                    ui.label(
+                        egui::RichText::new("Shell exited — palette: Restart terminal")
+                            .font(egui::FontId::monospace(11.0))
+                            .color(theme.muted),
+                    );
+                }
+
+                if let Some(terminal) = self.terminal.as_mut() {
+                    terminal.poll();
+                    clicked = terminal.show(ui, &theme, focused);
+                } else {
+                    ui.label(
+                        egui::RichText::new("Terminal unavailable")
+                            .font(egui::FontId::monospace(13.0))
+                            .color(theme.muted),
+                    );
+                }
+            });
+
+        if clicked {
+            self.terminal_focus = true;
+            self.close_problems();
+        }
+    }
+
     fn save_to(&mut self, path: PathBuf) {
         let rev = self.enqueue_save(path);
         if let Some((path, result)) = self.save_worker.wait_for(rev) {
@@ -3283,6 +3436,36 @@ impl Glyph {
             .map(|diagnostic| diagnostic.line)
     }
 
+    pub(crate) fn set_terminal_for_test(&mut self, terminal: TerminalState) {
+        self.terminal = Some(terminal);
+        self.terminal_open = true;
+        self.terminal_focus = true;
+    }
+
+    pub(crate) fn terminal_open(&self) -> bool {
+        self.terminal_open
+    }
+
+    pub(crate) fn feed_terminal_for_test(&mut self, bytes: &[u8]) {
+        if let Some(terminal) = self.terminal.as_mut() {
+            terminal.feed_for_test(bytes);
+        }
+    }
+
+    pub(crate) fn terminal_captured(&self) -> Vec<u8> {
+        self.terminal
+            .as_ref()
+            .map(|terminal| terminal.captured_for_test().to_vec())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn terminal_contents_for_test(&self) -> String {
+        self.terminal
+            .as_ref()
+            .map(TerminalState::contents_for_test)
+            .unwrap_or_default()
+    }
+
     pub(crate) fn finder_results(&mut self) -> Vec<String> {
         self.finder_rows().iter().map(FinderRow::display).collect()
     }
@@ -3395,6 +3578,18 @@ impl Glyph {
 
 impl eframe::App for Glyph {
     fn ui(&mut self, ui: &mut eframe::egui::Ui, _frame: &mut eframe::Frame) {
+        // The terminal owns the keyboard while focused; only its toggle is
+        // global. Input is consumed here, before every app shortcut.
+        if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Backtick)) {
+            self.toggle_terminal(ui.ctx());
+        }
+        self.handle_terminal_input(ui);
+        if !self.terminal_open {
+            if let Some(terminal) = self.terminal.as_mut() {
+                terminal.poll();
+            }
+        }
+
         // Theme & font-size controls. `+` is Shift+= on most layouts, so
         // accept both for zoom-in, and plain/shifted `-` for zoom-out.
         let zoom_in = ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Equals))
@@ -3598,6 +3793,7 @@ impl eframe::App for Glyph {
 
         // Borderless window: a whisper-thin strip at the top drags it.
         self.drag_strip(ui);
+        self.terminal_panel(ui);
         let overlay_open = self.finder.open
             || self.palette.open
             || self.save_as.open
@@ -3619,6 +3815,10 @@ impl eframe::App for Glyph {
                 )
             })
             .inner;
+
+        if interaction.clicked && self.terminal_open {
+            self.terminal_focus = false;
+        }
 
         if !interaction.edits.is_empty() {
             self.last_edit = Some(Instant::now());
@@ -3780,6 +3980,7 @@ fn save_settings(app: &Glyph) {
         file_pilot: app.file_pilot.clone(),
         project_roots: app.project_roots_setting.clone(),
         check_commands: app.check_commands.clone(),
+        terminal_shell: app.terminal_shell.clone(),
     };
     if std::fs::create_dir_all(&root).is_err() {
         return;
