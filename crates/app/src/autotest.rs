@@ -216,7 +216,7 @@ fn deleting_entire_multiline_file_paints_same_frame_safely() {
 }
 
 #[test]
-fn workspace_switcher_searches_and_opens_without_editing_current_buffer() {
+fn finder_searches_deep_files_and_opens_without_editing() {
     let sample = sample_py();
     let mut h = harness_with(&sample, "switcher");
     let original = h.state().buffer_text();
@@ -234,7 +234,7 @@ fn workspace_switcher_searches_and_opens_without_editing_current_buffer() {
 
     h.state_mut()
         .start_workspace_for_test(workspace.path().to_path_buf());
-    assert!(h.state().switcher_open());
+    assert!(h.state().finder_open());
     settle(&mut h, 100);
     assert!(h.state().workspace_ready());
 
@@ -242,19 +242,19 @@ fn workspace_switcher_searches_and_opens_without_editing_current_buffer() {
         h.event(eframe::egui::Event::Text(c.to_string()));
         h.step();
     }
-    let results = h.state_mut().switcher_results();
+    let results = h.state_mut().finder_results();
     assert_eq!(results[0], "src/main.py");
     assert_eq!(
         h.state().buffer_text(),
         original,
-        "switcher query must not edit the file"
+        "finder query must not edit the file"
     );
-    save_png(&mut h, "file_switcher_results");
+    save_png(&mut h, "finder_results");
 
     key(&h, eframe::egui::Key::ArrowDown, false, false);
     key(&h, eframe::egui::Key::Enter, false, false);
     frames(&mut h, 3);
-    assert!(!h.state().switcher_open());
+    assert!(!h.state().finder_open());
     assert_eq!(
         h.state().current_path().unwrap(),
         workspace
@@ -267,16 +267,16 @@ fn workspace_switcher_searches_and_opens_without_editing_current_buffer() {
 }
 
 #[test]
-fn ctrl_p_opens_and_escape_closes_switcher() {
+fn ctrl_p_opens_and_escape_closes_finder() {
     let sample = sample_py();
     let mut h = harness_with(&sample, "shortcut_switcher");
     key(&h, eframe::egui::Key::P, true, false);
     frames(&mut h, 2);
-    assert!(h.state().switcher_open());
+    assert!(h.state().finder_open());
 
     key(&h, eframe::egui::Key::Escape, false, false);
     frames(&mut h, 2);
-    assert!(!h.state().switcher_open());
+    assert!(!h.state().finder_open());
     assert_eq!(
         h.state().buffer_text(),
         sample,
@@ -716,7 +716,7 @@ fn workspace_search_opens_file_at_match() {
 
     key(&h, eframe::egui::Key::Enter, false, false);
     frames(&mut h, 3);
-    assert!(!h.state().switcher_open());
+    assert!(!h.state().finder_open());
     let path = workspace.path().join("needle.rs").canonicalize().unwrap();
     assert_eq!(h.state().current_path().unwrap(), path);
     assert_eq!(h.state().line_col(), (1, 3), "caret on the workspace match");
@@ -954,7 +954,7 @@ fn session_restore_reopens_workspace_silently() {
     h.state_mut()
         .start_workspace_for_test(workspace.path().to_path_buf());
     settle(&mut h, 100);
-    assert!(h.state().switcher_open(), "manual open shows the switcher");
+    assert!(h.state().finder_open(), "manual open shows the finder");
     key(&h, eframe::egui::Key::Escape, false, false);
     frames(&mut h, 2);
     h.state_mut().save_session_for_test();
@@ -970,7 +970,7 @@ fn session_restore_reopens_workspace_silently() {
         h2.state().workspace_ready(),
         "workspace re-indexed on restore"
     );
-    assert!(!h2.state().switcher_open(), "restore must not pop overlays");
+    assert!(!h2.state().finder_open(), "restore must not pop overlays");
     save_png(&mut h2, "ws_restore");
 }
 
@@ -996,103 +996,7 @@ fn giant_single_line_opens_and_jumps_to_end() {
     save_png(&mut h, "giant_line");
 }
 
-// ---- File Pilot integration: own browser + save-as, no native dialogs --------
-
-#[test]
-fn browser_overlay_opens_files_without_native_dialog() {
-    let sample = sample_py();
-    let (mut h, _config) = harness_with_fresh_config(&sample, "browser");
-
-    let root = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(root.path().join("sub")).unwrap();
-    std::fs::write(root.path().join("outer.py"), "outer = 1\n").unwrap();
-    std::fs::write(root.path().join("sub/inner.py"), "inner = 2\n").unwrap();
-
-    // Workspace context first: the browser starts at the workspace root.
-    h.state_mut()
-        .start_workspace_for_test(root.path().to_path_buf());
-
-    key(&h, eframe::egui::Key::O, true, false);
-    frames(&mut h, 2);
-    assert!(h.state().browser_open());
-
-    // Filter to the file and open it with Enter.
-    for c in "outer".chars() {
-        h.event(eframe::egui::Event::Text(c.to_string()));
-        h.step();
-    }
-    frames(&mut h, 2);
-    save_png(&mut h, "browser_filter_local");
-    key(&h, eframe::egui::Key::Enter, false, false);
-    frames(&mut h, 3);
-    assert_eq!(
-        h.state().current_path().unwrap(),
-        root.path().join("outer.py").canonicalize().unwrap(),
-        "browser picked the file"
-    );
-    save_png(&mut h, "browser_open_file");
-
-    // Navigation: re-open, step into `sub` with →, open inner.py.
-    key(&h, eframe::egui::Key::O, true, false);
-    frames(&mut h, 2);
-    for c in "sub".chars() {
-        h.event(eframe::egui::Event::Text(c.to_string()));
-        h.step();
-    }
-    key(&h, eframe::egui::Key::Enter, false, false);
-    frames(&mut h, 2);
-    for c in "inner".chars() {
-        h.event(eframe::egui::Event::Text(c.to_string()));
-        h.step();
-    }
-    key(&h, eframe::egui::Key::Enter, false, false);
-    frames(&mut h, 3);
-    assert_eq!(
-        h.state().current_path().unwrap(),
-        root.path().join("sub/inner.py").canonicalize().unwrap(),
-        "navigated into the directory and opened the file"
-    );
-}
-
-#[test]
-fn browser_workspace_mode_sets_workspace() {
-    let sample = sample_py();
-    let (mut h, _config) = harness_with_fresh_config(&sample, "browser_ws");
-
-    let root = tempfile::Builder::new()
-        .prefix("glyphwsbrowser")
-        .tempdir()
-        .unwrap();
-    std::fs::create_dir_all(root.path().join("project")).unwrap();
-    std::fs::write(root.path().join("project/main.rs"), "fn main() {}\n").unwrap();
-
-    key(&h, eframe::egui::Key::O, true, true);
-    frames(&mut h, 2);
-
-    // The browser starts at the current file's folder (no workspace yet).
-    // Navigate up to %TEMP%, into this test's uniquely-named temp dir, then
-    // into `project`.
-    key(&h, eframe::egui::Key::Backspace, false, false);
-    frames(&mut h, 2);
-    for c in "glyphwsbrowser".chars() {
-        h.event(eframe::egui::Event::Text(c.to_string()));
-        h.step();
-    }
-    key(&h, eframe::egui::Key::Enter, false, false);
-    frames(&mut h, 2);
-    h.state_mut().set_browser_filter("project");
-    frames(&mut h, 2);
-    // Ctrl+Enter turns the highlighted folder into the workspace.
-    key(&h, eframe::egui::Key::Enter, true, false);
-    settle(&mut h, 250);
-
-    assert!(h.state().workspace_ready(), "workspace set from browser");
-    assert!(
-        h.state().switcher_open(),
-        "workspace pick opens the switcher"
-    );
-    save_png(&mut h, "browser_workspace");
-}
+// ---- File Pilot integration: save-as overlay, no native dialogs --------------
 
 #[test]
 fn save_as_overlay_writes_the_typed_path() {
@@ -1146,117 +1050,138 @@ fn reveal_in_file_pilot_reports_missing_exe_quietly() {
     save_png(&mut h, "filepilot_reveal");
 }
 
-#[test]
-fn browser_accepts_typed_paths() {
-    let sample = sample_py();
-    let (mut h, _config) = harness_with_fresh_config(&sample, "browser_path");
-
-    let root = tempfile::Builder::new()
-        .prefix("glyphpath")
-        .tempdir()
-        .unwrap();
-
-    // Workspace mode: type the full folder path, Enter sets it as workspace.
-    key(&h, eframe::egui::Key::O, true, true);
-    frames(&mut h, 2);
-    h.state_mut()
-        .set_browser_filter(&root.path().to_string_lossy());
-    frames(&mut h, 2);
-    key(&h, eframe::egui::Key::Enter, true, false);
-    frames(&mut h, 3);
-    assert!(
-        h.state().workspace_ready(),
-        "typed path became the workspace"
-    );
-    assert!(
-        h.state().switcher_open(),
-        "workspace pick opens the switcher"
-    );
-    save_png(&mut h, "browser_typed_path_ws");
-}
+// ---- Project search: one bar, every depth ------------------------------------
 
 #[test]
-fn browser_typed_path_navigates_in_file_mode() {
+fn finder_empty_query_shows_recents_not_a_dump() {
     let sample = sample_py();
-    let (mut h, _config) = harness_with_fresh_config(&sample, "browser_nav");
-
+    let (mut h, _config) = harness_with_fresh_config(&sample, "finder_empty");
     let root = tempfile::Builder::new()
-        .prefix("glyphnav")
+        .prefix("glyphfindempty")
         .tempdir()
         .unwrap();
-    std::fs::write(root.path().join("target.py"), "x = 1\n").unwrap();
-
-    key(&h, eframe::egui::Key::O, true, false);
-    frames(&mut h, 2);
+    std::fs::write(root.path().join("noise.rs"), "fn n() {}\n").unwrap();
     h.state_mut()
-        .set_browser_filter(&root.path().to_string_lossy());
-    frames(&mut h, 2);
-    key(&h, eframe::egui::Key::Enter, false, false);
-    frames(&mut h, 2);
-    assert_eq!(
-        h.state().browser_dir_display(),
-        root.path()
-            .canonicalize()
-            .unwrap()
-            .to_string_lossy()
-            .to_string(),
-        "typed path navigated the browser"
-    );
+        .start_workspace_for_test(root.path().to_path_buf());
+    settle(&mut h, 120);
 
-    // The listing now shows target.py; open it.
-    for c in "target".chars() {
-        h.event(eframe::egui::Event::Text(c.to_string()));
-        h.step();
-    }
-    key(&h, eframe::egui::Key::Enter, false, false);
-    frames(&mut h, 3);
-    assert_eq!(
-        h.state().current_path().unwrap(),
-        root.path().join("target.py").canonicalize().unwrap(),
-        "opened the file from the navigated listing"
+    let results = h.state_mut().finder_results();
+    assert!(
+        !results.iter().any(|r| r == "noise.rs"),
+        "empty query must not list workspace files: {results:?}"
+    );
+    save_png(&mut h, "finder_empty");
+
+    h.state_mut().set_finder_query("noise");
+    frames(&mut h, 2);
+    let results = h.state_mut().finder_results();
+    assert!(
+        results.iter().any(|r| r == "noise.rs"),
+        "typing finds the file: {results:?}"
     );
 }
 
 #[test]
-fn browser_finds_workspace_files_below_a_section() {
+fn finder_folder_result_can_become_the_workspace() {
     let sample = sample_py();
-    let (mut h, _config) = harness_with_fresh_config(&sample, "browser_ws_hits");
-
+    let (mut h, _config) = harness_with_fresh_config(&sample, "finder_ws");
     let root = tempfile::Builder::new()
-        .prefix("glyphwshits")
+        .prefix("glyphfinderws")
         .tempdir()
         .unwrap();
-    let deep = root.path().join("deep/nested");
-    std::fs::create_dir_all(&deep).unwrap();
-    std::fs::write(deep.join("unique_marker.rs"), "fn marker() {}\n").unwrap();
+    std::fs::create_dir_all(root.path().join("project")).unwrap();
+    std::fs::write(root.path().join("project/readme.md"), "# hi\n").unwrap();
 
     h.state_mut()
         .start_workspace_for_test(root.path().to_path_buf());
-    let start = Instant::now();
-    while !h.state().workspace_ready() && start.elapsed() < Duration::from_secs(5) {
+    settle(&mut h, 150);
+    h.state_mut().set_finder_query("project");
+    frames(&mut h, 2);
+
+    let results = h.state_mut().finder_results();
+    let index = results
+        .iter()
+        .position(|r| r == "project/")
+        .unwrap_or_else(|| panic!("folder row listed: {results:?}"));
+    for _ in 0..index {
+        key(&h, eframe::egui::Key::ArrowDown, false, false);
         h.step();
-        std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(h.state().workspace_ready(), "workspace indexed");
+    key(&h, eframe::egui::Key::Enter, false, false);
+    settle(&mut h, 250);
 
-    // Browse the workspace root; the file is nested, so only the
-    // workspace search can surface it.
-    key(&h, eframe::egui::Key::O, true, false);
-    frames(&mut h, 2);
-    h.state_mut().set_browser_filter("unique_marker");
-    frames(&mut h, 2);
-
-    let names = h.state_mut().browser_visible_names();
-    assert!(
-        names
-            .iter()
-            .any(|n| n.ends_with("unique_marker.rs") && n.contains('/')),
-        "workspace hit listed with its relative path: {names:?}"
+    assert!(!h.state().finder_open(), "adopting closes the bar");
+    assert_eq!(
+        h.state()
+            .workspace_root_path()
+            .unwrap()
+            .canonicalize()
+            .unwrap(),
+        root.path().join("project").canonicalize().unwrap()
     );
-    save_png(&mut h, "browser_workspace_matches");
 }
 
-// ---- Autosave: no manual saving, nothing lost --------------------------------
+#[test]
+fn finder_typed_folder_path_sets_workspace() {
+    let sample = sample_py();
+    let (mut h, _config) = harness_with_fresh_config(&sample, "finder_typed");
+    let root = tempfile::Builder::new()
+        .prefix("glyphtypedws")
+        .tempdir()
+        .unwrap();
+
+    key(&h, eframe::egui::Key::O, true, false);
+    frames(&mut h, 2);
+    h.state_mut()
+        .set_finder_query(&root.path().to_string_lossy());
+    frames(&mut h, 2);
+
+    let results = h.state_mut().finder_results();
+    assert!(
+        results.iter().any(|r| r.contains("glyphtypedws")),
+        "typed path row shown: {results:?}"
+    );
+    save_png(&mut h, "finder_typed_path");
+
+    key(&h, eframe::egui::Key::Enter, false, false);
+    settle(&mut h, 250);
+    assert_eq!(
+        h.state()
+            .workspace_root_path()
+            .unwrap()
+            .canonicalize()
+            .unwrap(),
+        root.path().canonicalize().unwrap()
+    );
+}
+
+#[test]
+fn finder_ctrl_enter_on_file_adopts_its_folder() {
+    let sample = sample_py();
+    let (mut h, _config) = harness_with_fresh_config(&sample, "finder_ctrl_enter");
+    let root = tempfile::Builder::new()
+        .prefix("glyphctrlfolder")
+        .tempdir()
+        .unwrap();
+    std::fs::write(root.path().join("solo.rs"), "fn solo() {}\n").unwrap();
+
+    h.state_mut()
+        .start_workspace_for_test(root.path().to_path_buf());
+    settle(&mut h, 150);
+    h.state_mut().set_finder_query("solo.rs");
+    frames(&mut h, 2);
+    key(&h, eframe::egui::Key::Enter, true, false);
+    settle(&mut h, 250);
+
+    assert_eq!(
+        h.state()
+            .workspace_root_path()
+            .unwrap()
+            .canonicalize()
+            .unwrap(),
+        root.path().canonicalize().unwrap()
+    );
+}
 
 #[test]
 fn autosave_writes_after_typing_pauses() {
@@ -1356,75 +1281,6 @@ fn ctrl_q_flushes_the_buffer() {
         "Ctrl+Q saved before closing: {saved:?}"
     );
 }
-
-// ---- Browser listing hygiene -------------------------------------------------
-
-#[test]
-fn browser_hides_dot_entries_and_one_menu_lists_everything() {
-    let sample = sample_py();
-    let (mut h, _config) = harness_with_fresh_config(&sample, "browser_hygiene");
-
-    let root = tempfile::Builder::new()
-        .prefix("hushhyg")
-        .tempdir()
-        .unwrap();
-    std::fs::create_dir_all(root.path().join("visible_dir")).unwrap();
-    std::fs::create_dir_all(root.path().join(".hidden_dir")).unwrap();
-    std::fs::write(root.path().join("plain.txt"), "x").unwrap();
-    std::fs::write(root.path().join(".hidden.txt"), "x").unwrap();
-
-    // Workspace roots the browser at the project.
-    h.state_mut()
-        .start_workspace_for_test(root.path().to_path_buf());
-    settle(&mut h, 100);
-
-    // File mode (Ctrl+O): dot entries hidden, regular entries shown.
-    key(&h, eframe::egui::Key::O, true, false);
-    frames(&mut h, 2);
-    let names = h.state_mut().browser_visible_names();
-    assert!(
-        names.iter().any(|n| n == "visible_dir"),
-        "dirs listed: {names:?}"
-    );
-    assert!(
-        names.iter().any(|n| n == "plain.txt"),
-        "files listed in file mode"
-    );
-    assert!(
-        !names.iter().any(|n| n.starts_with('.') && n != ".."),
-        "dot entries hidden by default: {names:?}"
-    );
-
-    // Typing a filter reveals hidden entries.
-    for c in "hidden".chars() {
-        h.event(eframe::egui::Event::Text(c.to_string()));
-        h.step();
-    }
-    let names = h.state_mut().browser_visible_names();
-    assert!(
-        names.iter().any(|n| n == ".hidden_dir"),
-        "hidden entries appear when filtering: {names:?}"
-    );
-
-    // Ctrl+Shift+O opens the same overlay: files stay visible, and a
-    // folder becomes a workspace with Ctrl+Enter — no second menu.
-    key(&h, eframe::egui::Key::Escape, false, false);
-    frames(&mut h, 2);
-    key(&h, eframe::egui::Key::O, true, true);
-    frames(&mut h, 2);
-    let names = h.state_mut().browser_visible_names();
-    assert!(
-        names.iter().any(|n| n == "visible_dir"),
-        "folders listed: {names:?}"
-    );
-    assert!(
-        names.iter().any(|n| n == "plain.txt"),
-        "files are listed in the one unified menu: {names:?}"
-    );
-    save_png(&mut h, "browser_unified");
-}
-
-// ---- Deep QA sweep -----------------------------------------------------------
 
 #[test]
 fn editing_navigation_and_selection_sweep() {
@@ -1526,121 +1382,6 @@ fn palette_command_opens_find_overlay() {
     key(&h, eframe::egui::Key::Escape, false, false);
     frames(&mut h, 2);
     assert!(!h.state().find_open());
-}
-
-#[test]
-fn browser_left_arrow_goes_up() {
-    let sample = sample_py();
-    let (mut h, _config) = harness_with_fresh_config(&sample, "sweep_browser_up");
-
-    let root = tempfile::Builder::new()
-        .prefix("glyphup")
-        .tempdir()
-        .unwrap();
-    std::fs::create_dir_all(root.path().join("sub")).unwrap();
-    std::fs::write(root.path().join("sub/x.py"), "x = 1\n").unwrap();
-    h.state_mut()
-        .start_workspace_for_test(root.path().to_path_buf());
-    settle(&mut h, 100);
-
-    key(&h, eframe::egui::Key::O, true, false);
-    frames(&mut h, 2);
-    h.state_mut().set_browser_filter("sub");
-    frames(&mut h, 2);
-    key(&h, eframe::egui::Key::Enter, false, false);
-    frames(&mut h, 2);
-    let inside = h.state().browser_dir_display();
-
-    key(&h, eframe::egui::Key::ArrowLeft, false, false);
-    frames(&mut h, 2);
-    let up = h.state().browser_dir_display();
-    assert_ne!(inside, up, "left arrow navigated up one level");
-    save_png(&mut h, "sweep_browser_up");
-}
-
-#[test]
-fn switcher_path_rows_are_readable() {
-    let sample = sample_py();
-    let (mut h, _config) = harness_with_fresh_config(&sample, "sweep_rows");
-
-    let root = tempfile::Builder::new()
-        .prefix("glyphrows")
-        .tempdir()
-        .unwrap();
-    let deep = root
-        .path()
-        .join("a/very/deeply/nested/directory/tree/for/testing/purposes");
-    std::fs::create_dir_all(&deep).unwrap();
-    std::fs::write(
-        deep.join("a_really_long_filename_for_row_testing.rs"),
-        "fn x() {}\n",
-    )
-    .unwrap();
-    std::fs::write(root.path().join("short.rs"), "fn y() {}\n").unwrap();
-    h.state_mut()
-        .start_workspace_for_test(root.path().to_path_buf());
-    settle(&mut h, 150);
-
-    key(&h, eframe::egui::Key::P, true, false);
-    frames(&mut h, 2);
-    let results = h.state_mut().switcher_results();
-    assert!(!results.is_empty(), "files indexed: {results:?}");
-    save_png(&mut h, "switcher_long_paths");
-}
-
-#[test]
-fn switcher_lists_folders_and_drills_down() {
-    let sample = sample_py();
-    let (mut h, _config) = harness_with_fresh_config(&sample, "switcher_drill");
-
-    let root = tempfile::Builder::new()
-        .prefix("glyphdrill")
-        .tempdir()
-        .unwrap();
-    std::fs::create_dir_all(root.path().join("alpha")).unwrap();
-    std::fs::create_dir_all(root.path().join("beta")).unwrap();
-    std::fs::write(root.path().join("alpha/a.rs"), "fn a() {}\n").unwrap();
-    std::fs::write(root.path().join("beta/b.rs"), "fn b() {}\n").unwrap();
-    std::fs::write(root.path().join("root.rs"), "fn r() {}\n").unwrap();
-    h.state_mut()
-        .start_workspace_for_test(root.path().to_path_buf());
-    settle(&mut h, 120);
-
-    key(&h, eframe::egui::Key::P, true, false);
-    frames(&mut h, 2);
-    let results = h.state_mut().switcher_results();
-    assert!(
-        results.iter().any(|r| r == "alpha/"),
-        "folders listed: {results:?}"
-    );
-    assert!(
-        results.iter().any(|r| r == "beta/"),
-        "folders listed: {results:?}"
-    );
-    assert!(
-        !results.iter().any(|r| r == "root.rs"),
-        "empty query shows folders, not a file dump: {results:?}"
-    );
-    save_png(&mut h, "switcher_folders");
-
-    // Enter on the first folder drills into it; the list becomes its files.
-    key(&h, eframe::egui::Key::Enter, false, false);
-    frames(&mut h, 2);
-    let results = h.state_mut().switcher_results();
-    assert!(
-        results.iter().any(|r| r == "alpha/a.rs"),
-        "drilled into alpha: {results:?}"
-    );
-    assert!(h.state().switcher_open(), "drill keeps the switcher open");
-
-    // Enter opens the file.
-    key(&h, eframe::egui::Key::Enter, false, false);
-    frames(&mut h, 3);
-    assert_eq!(
-        h.state().current_path().unwrap(),
-        root.path().join("alpha/a.rs").canonicalize().unwrap()
-    );
-    save_png(&mut h, "switcher_drilled");
 }
 
 #[test]

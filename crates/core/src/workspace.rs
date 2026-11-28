@@ -45,6 +45,10 @@ pub struct RecentEntry {
 pub struct WorkspaceIndex {
     root: PathBuf,
     files: Vec<IndexedFile>,
+    /// Every unique directory that contains an indexed file, as
+    /// workspace-relative slash paths. Built once at scan time; the finder
+    /// matches folders without walking the file list per keystroke.
+    dirs: Vec<String>,
 }
 
 impl WorkspaceIndex {
@@ -99,7 +103,21 @@ impl WorkspaceIndex {
             });
         }
         files.sort_by(|a, b| a.display.cmp(&b.display));
-        Ok(Self { root, files })
+
+        let mut dir_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for file in &files {
+            for (i, c) in file.display.char_indices() {
+                if c == '/' {
+                    dir_set.insert(file.display[..i].to_string());
+                }
+            }
+        }
+
+        Ok(Self {
+            root,
+            files,
+            dirs: dir_set.into_iter().collect(),
+        })
     }
 
     pub fn root(&self) -> &Path {
@@ -166,24 +184,11 @@ impl WorkspaceIndex {
         let q_lower: String = q.chars().flat_map(char::to_lowercase).collect();
         let empty = q.is_empty();
 
-        let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        for file in &self.files {
-            let mut start = 0usize;
-            for (i, c) in file.display.char_indices() {
-                if c == '/' {
-                    let dir = &file.display[..i];
-                    if !empty || !dir.contains('/') {
-                        seen.insert(dir.to_string());
-                    }
-                    start = i + 1;
-                }
-            }
-            let _ = start;
-        }
-
         let root = self.root.clone();
-        let mut out: Vec<DirMatch> = seen
-            .into_iter()
+        let mut out: Vec<DirMatch> = self
+            .dirs
+            .iter()
+            .filter(|dir| !empty || !dir.contains('/'))
             .filter_map(|dir| {
                 let lower: Vec<char> = dir.chars().flat_map(char::to_lowercase).collect();
                 let score = if empty {

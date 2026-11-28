@@ -21,6 +21,8 @@ const HIGHLIGHT_DEBOUNCE: Duration = Duration::from_millis(150);
 const AUTOSAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 const RECENT_LIMIT: usize = 200;
 const SWITCHER_LIMIT: usize = 12;
+const FINDER_LIMIT: usize = 14;
+const WORKSPACE_HISTORY: usize = 12;
 const WS_SEARCH_MAX_MATCHES: usize = 200;
 const WS_SEARCH_MAX_FILE: u64 = 2 * 1024 * 1024;
 const WS_SEARCH_DEBOUNCE: Duration = Duration::from_millis(200);
@@ -78,11 +80,12 @@ impl Default for Settings {
 }
 
 #[derive(Default)]
-struct SwitcherState {
+struct FinderState {
     open: bool,
     query: String,
     selected: usize,
-    focus_query: bool,
+    focus: bool,
+    scroll_to_selected: bool,
 }
 
 /// All find/replace/goto/workspace-search overlays. At most one is open;
@@ -180,64 +183,69 @@ struct WsMatch {
     snippet: String,
 }
 
-/// The one Open overlay: folders, files, places and workspace matches in a
-/// single calm surface.
-#[derive(Default)]
-struct BrowserState {
-    open: bool,
-    dir: PathBuf,
-    /// Raw listing for the current directory (folders then files, sorted).
-    /// Read only when the directory changes.
-    entries: Vec<BrowseEntry>,
-    /// The rows actually drawn, cached per (dir, filter).
-    rows: Vec<BrowserRow>,
-    rows_key: Option<(PathBuf, String)>,
-    selected: usize,
-    filter: String,
-    focus: bool,
-    scroll_to_selected: bool,
-}
-
+/// One result of the project search.
 #[derive(Clone, Debug)]
-struct BrowseEntry {
-    name: String,
-    path: PathBuf,
-    is_dir: bool,
-}
-
-/// One line in the Open overlay.
-#[derive(Clone, Debug)]
-enum BrowserRow {
-    /// A validated path typed into the field.
-    GoTo {
-        path: PathBuf,
-    },
-    /// The folder above the current one, named so it reads as a destination.
-    Parent {
-        name: String,
-        path: PathBuf,
-    },
-    Dir {
-        name: String,
-        path: PathBuf,
-    },
+enum FinderRow {
     File {
-        name: String,
-        path: PathBuf,
-    },
-    /// A fuzzy match from the workspace index, shown below a divider.
-    WorkspaceFile {
         display: String,
         path: PathBuf,
+        score: i64,
     },
-    /// A dim section label; not selectable.
-    Section(&'static str),
+    /// A folder in the workspace; activating it adopts it as the workspace.
+    Dir {
+        display: String,
+        path: PathBuf,
+        score: i64,
+    },
+    /// A workspace you used before, even if it is not indexed now.
+    Workspace {
+        display: String,
+        path: PathBuf,
+        score: i64,
+    },
+    /// A validated absolute path typed into the field.
+    GoTo { path: PathBuf, is_dir: bool },
 }
 
-impl BrowserRow {
-    fn is_selectable(&self) -> bool {
-        !matches!(self, BrowserRow::Section(_))
+impl FinderRow {
+    fn display(&self) -> String {
+        match self {
+            FinderRow::File { display, .. } | FinderRow::Dir { display, .. } => display.clone(),
+            FinderRow::Workspace { display, .. } => format!("{display}/"),
+            FinderRow::GoTo { path, is_dir } => {
+                let shown = clean_path_display(path);
+                if *is_dir {
+                    format!("{shown}/")
+                } else {
+                    shown
+                }
+            }
+        }
     }
+
+    fn path(&self) -> &Path {
+        match self {
+            FinderRow::File { path, .. }
+            | FinderRow::Dir { path, .. }
+            | FinderRow::Workspace { path, .. }
+            | FinderRow::GoTo { path, .. } => path,
+        }
+    }
+
+    fn score(&self) -> i64 {
+        match self {
+            FinderRow::File { score, .. }
+            | FinderRow::Dir { score, .. }
+            | FinderRow::Workspace { score, .. } => *score,
+            FinderRow::GoTo { .. } => i64::MAX,
+        }
+    }
+}
+
+fn workspace_label(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| clean_path_display(path))
 }
 
 /// Path-input overlay for "Save as…" (relocating a draft or a saved file).
@@ -246,26 +254,6 @@ struct SaveAsState {
     open: bool,
     path: String,
     focus: bool,
-}
-
-/// Ctrl+P entries: folders (drill in) and files (open).
-#[derive(Clone, Debug)]
-enum SwitchEntry {
-    Dir {
-        display: String,
-        path: PathBuf,
-        score: i64,
-    },
-    File(FileMatch),
-}
-
-impl SwitchEntry {
-    fn display(&self) -> &str {
-        match self {
-            SwitchEntry::Dir { display, .. } => display,
-            SwitchEntry::File(f) => &f.display,
-        }
-    }
 }
 
 /// Ctrl+Shift+P: commands and files in one box.
@@ -322,7 +310,7 @@ fn command_list() -> &'static [CommandDef] {
                 label: "Find in file",
                 shortcut: "Ctrl+F",
                 run: |glyph, _ctx| {
-                    glyph.switcher.open = false;
+                    glyph.finder.open = false;
                     glyph.search.open_find();
                 },
             },
@@ -330,7 +318,7 @@ fn command_list() -> &'static [CommandDef] {
                 label: "Replace",
                 shortcut: "Ctrl+H",
                 run: |glyph, _ctx| {
-                    glyph.switcher.open = false;
+                    glyph.finder.open = false;
                     glyph.search.open_replace();
                 },
             },
@@ -338,7 +326,7 @@ fn command_list() -> &'static [CommandDef] {
                 label: "Go to line",
                 shortcut: "Ctrl+G",
                 run: |glyph, _ctx| {
-                    glyph.switcher.open = false;
+                    glyph.finder.open = false;
                     glyph.search.open_goto();
                 },
             },
@@ -346,14 +334,14 @@ fn command_list() -> &'static [CommandDef] {
                 label: "Search workspace",
                 shortcut: "Ctrl+Shift+F",
                 run: |glyph, _ctx| {
-                    glyph.switcher.open = false;
+                    glyph.finder.open = false;
                     glyph.search.open_ws();
                 },
             },
             CommandDef {
-                label: "Find file in workspace",
+                label: "Search project",
                 shortcut: "Ctrl+P",
-                run: |glyph, _ctx| glyph.open_switcher(),
+                run: |glyph, _ctx| glyph.open_finder(),
             },
             CommandDef {
                 label: "Save now",
@@ -366,9 +354,9 @@ fn command_list() -> &'static [CommandDef] {
                 run: |glyph, _ctx| glyph.open_save_as(),
             },
             CommandDef {
-                label: "Open file or folder…",
+                label: "Search project (files and folders)…",
                 shortcut: "Ctrl+O",
-                run: |glyph, _ctx| glyph.open_browser(),
+                run: |glyph, _ctx| glyph.open_finder(),
             },
             CommandDef {
                 label: "Use this folder as workspace",
@@ -376,7 +364,7 @@ fn command_list() -> &'static [CommandDef] {
                 run: |glyph, _ctx| {
                     let dir = glyph.browse_root();
                     glyph.set_workspace(dir);
-                    glyph.open_switcher();
+                    glyph.open_finder();
                 },
             },
             CommandDef {
@@ -503,34 +491,6 @@ fn file_row_text(
     job
 }
 
-/// A selectable, single-line, truncated row with an accent pill when
-/// selected. `width` caps the row (None = all available); `egui::Label`'s
-/// truncate guarantees no wrapping at any font size.
-fn selectable_row(
-    ui: &mut egui::Ui,
-    job: egui::text::LayoutJob,
-    selected: bool,
-    accent_soft: Color32,
-    width: Option<f32>,
-) -> egui::Response {
-    let row_h = ui.spacing().interact_size.y.max(22.0);
-    let w = width.unwrap_or_else(|| ui.available_width());
-    let start = ui.next_widget_position();
-    let full = egui::Rect::from_min_size(start, egui::vec2(w, row_h));
-    if selected {
-        ui.painter()
-            .rect_filled(full.shrink2(egui::vec2(0.0, 2.0)), 6.0, accent_soft);
-    }
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, row_h), egui::Sense::hover());
-    ui.scope_builder(
-        egui::UiBuilder::new()
-            .max_rect(rect.shrink2(egui::vec2(8.0, 0.0)))
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-        |ui| ui.add(egui::Label::new(job).truncate().sense(egui::Sense::click())),
-    )
-    .inner
-}
-
 /// The selection pill color used by list rows (soft accent).
 fn row_accent(theme: &Theme) -> Color32 {
     Color32::from_rgba_unmultiplied(theme.accent.r(), theme.accent.g(), theme.accent.b(), 48)
@@ -588,6 +548,30 @@ fn palette_row(
     response
 }
 
+/// Parent dimmed, filename bright, matched characters tinted — one line.
+fn file_result_job(
+    display: &str,
+    query: &str,
+    theme: &Theme,
+    max_chars: usize,
+) -> egui::text::LayoutJob {
+    let (parent, name) = match display.rsplit_once('/') {
+        Some((parent, name)) => (format!("{parent}/"), name.to_string()),
+        None => (String::new(), display.to_string()),
+    };
+    let budget = max_chars.saturating_sub(name.chars().count());
+    let mut job = egui::text::LayoutJob::default();
+    if !parent.is_empty() {
+        job.append(
+            &fit_head(&parent, budget),
+            0.0,
+            egui::text::TextFormat::simple(theme.font_id(), theme.muted),
+        );
+    }
+    append_highlighted(&mut job, &name, query, theme);
+    job
+}
+
 /// Soft accent wash used by rows and chips.
 fn accent_wash(theme: &Theme, alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(theme.accent.r(), theme.accent.g(), theme.accent.b(), alpha)
@@ -640,10 +624,9 @@ fn append_highlighted(job: &mut egui::text::LayoutJob, text: &str, query: &str, 
     }
 }
 
-/// One fixed-height list row. The pill sits under the text, with a thin
-/// accent bar on the left when selected so it reads as a file dialog rather
-/// than a text block.
-fn browser_list_row(
+/// One fixed-height result row: accent bar and soft pill when selected,
+/// truncated label on the left, a small tag on the right.
+fn finder_result_row(
     ui: &mut egui::Ui,
     job: egui::text::LayoutJob,
     tag: Option<&str>,
@@ -709,66 +692,6 @@ fn browser_list_row(
     response
 }
 
-/// A section divider ("workspace").
-fn browser_section_row(ui: &mut egui::Ui, label: &str, row_h: f32, theme: &Theme) {
-    let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), row_h),
-        egui::Sense::hover(),
-    );
-    let painter = ui.painter();
-    painter.hline(
-        rect.x_range(),
-        rect.top() + 3.0,
-        egui::Stroke::new(1.0, theme.hairline),
-    );
-    painter.text(
-        egui::Pos2::new(rect.left() + 12.0, rect.bottom() - 9.0),
-        egui::Align2::LEFT_BOTTOM,
-        label,
-        egui::FontId::monospace(10.0),
-        theme.muted,
-    );
-}
-
-/// A small rounded chip — places, the workspace action, key hints.
-fn browser_chip(ui: &mut egui::Ui, theme: &Theme, label: &str, active: bool) -> egui::Response {
-    let stroke = if active {
-        egui::Stroke::new(1.0, theme.accent)
-    } else {
-        egui::Stroke::new(1.0, theme.hairline)
-    };
-    let fill = if active {
-        accent_wash(theme, 36)
-    } else {
-        Color32::from_rgba_unmultiplied(
-            theme.hairline.r(),
-            theme.hairline.g(),
-            theme.hairline.b(),
-            140,
-        )
-    };
-    let response = egui::Frame::NONE
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(6)
-        .inner_margin(egui::Margin::symmetric(8, 3))
-        .show(ui, |ui| {
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(label)
-                        .font(egui::FontId::monospace(11.0))
-                        .color(if active { theme.fg } else { theme.muted }),
-                )
-                .sense(egui::Sense::click()),
-            )
-        })
-        .inner;
-    if response.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    response
-}
-
 /// A keycap + label for the footer, e.g. `[↵] open`.
 fn key_hint(ui: &mut egui::Ui, theme: &Theme, key: &str, label: &str) {
     egui::Frame::NONE
@@ -794,83 +717,6 @@ fn key_hint(ui: &mut egui::Ui, theme: &Theme, key: &str, label: &str) {
             .color(theme.muted),
     );
     ui.add_space(10.0);
-}
-
-/// One-line clickable breadcrumb. Drops leading crumbs when the path is too
-/// long for the row, so it never wraps; every segment is a jump target.
-fn breadcrumb(ui: &mut egui::Ui, theme: &Theme, dir: &Path, max_width: f32) -> Option<PathBuf> {
-    let crumb_font = egui::FontId::monospace(13.0);
-    let char_w = ui.fonts_mut(|f| f.glyph_width(&crumb_font, 'M'));
-    let sep = "  /  ";
-
-    let mut chain: Vec<(String, PathBuf)> = Vec::new();
-    let mut ancestors: Vec<PathBuf> = dir.ancestors().map(Path::to_path_buf).collect();
-    ancestors.reverse();
-    for (index, path) in ancestors.iter().enumerate() {
-        let label = if index == 0 {
-            clean_path_display(path)
-        } else {
-            path.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| clean_path_display(path))
-        };
-        if !label.is_empty() {
-            chain.push((label, path.clone()));
-        }
-    }
-
-    let mut start = 0;
-    while chain.len() - start > 1 {
-        let width: f32 = chain[start..]
-            .iter()
-            .map(|(label, _)| (label.chars().count() + sep.chars().count()) as f32 * char_w)
-            .sum();
-        if width <= max_width {
-            break;
-        }
-        start += 1;
-    }
-
-    let mut clicked = None;
-    if start > 0 {
-        ui.label(
-            egui::RichText::new(format!("…{sep}"))
-                .font(crumb_font.clone())
-                .color(theme.muted),
-        );
-    }
-    for (index, (label, path)) in chain.iter().enumerate().skip(start) {
-        if index > start {
-            ui.label(
-                egui::RichText::new(sep)
-                    .font(crumb_font.clone())
-                    .color(theme.hairline),
-            );
-        }
-        let last = index + 1 == chain.len();
-        let color = if last { theme.fg } else { theme.muted };
-        let response = ui.add(
-            egui::Label::new(
-                egui::RichText::new(label.as_str())
-                    .font(crumb_font.clone())
-                    .color(color),
-            )
-            .sense(egui::Sense::click()),
-        );
-        if response.hovered() && !last {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            let underline = egui::Rect::from_min_max(
-                response.rect.min + egui::vec2(0.0, response.rect.height()),
-                response.rect.max + egui::vec2(0.0, 1.0),
-            );
-            ui.painter()
-                .rect_filled(underline, 0.0, accent_wash(theme, 160));
-        }
-        if response.clicked() && !last {
-            clicked = Some(path.clone());
-        }
-    }
-    clicked
 }
 
 /// Keep the tail (the significant end of a path), prefix with an ellipsis.
@@ -915,15 +761,15 @@ pub struct Glyph {
     workspace_root: Option<PathBuf>,
     workspace_error: Option<String>,
     recent: Vec<RecentEntry>,
-    switcher: SwitcherState,
+    finder: FinderState,
     search: SearchState,
     palette: PaletteState,
-    browser: BrowserState,
+    recent_workspaces: Vec<PathBuf>,
     save_as: SaveAsState,
     file_pilot: Option<String>,
     /// Search results cached per query — recomputing the fuzzy rank over the
     /// whole file index every frame was making overlays jank on big projects.
-    switcher_cache: Option<(String, Vec<SwitchEntry>)>,
+    finder_cache: Option<(String, Vec<FinderRow>)>,
     palette_cache: Option<(String, Vec<PaletteEntry>)>,
     find_cache: Option<(String, Vec<Match>)>,
     /// Test override for where settings/recent live (None → user config dir).
@@ -979,13 +825,13 @@ impl Glyph {
             workspace_root: None,
             workspace_error: None,
             recent: load_recent_in(settings_dir.as_deref()),
-            switcher: SwitcherState::default(),
+            finder: FinderState::default(),
             search: SearchState::default(),
             palette: PaletteState::default(),
-            browser: BrowserState::default(),
             save_as: SaveAsState::default(),
             file_pilot: settings.file_pilot.clone(),
-            switcher_cache: None,
+            recent_workspaces: load_workspaces_in(settings_dir.as_deref()),
+            finder_cache: None,
             palette_cache: None,
             find_cache: None,
             settings_dir: settings_dir.clone(),
@@ -1086,12 +932,12 @@ impl Glyph {
         }
     }
 
-    /// Where browsing starts: the workspace if set, else the current file's
-    /// folder, else home.
+    /// Where "Save as…" and reveal start: the workspace, the current file's
+    /// folder, then home.
     fn browse_root(&self) -> PathBuf {
         self.workspace_root
             .as_ref()
-            .filter(|d| d.is_dir())
+            .filter(|dir| dir.is_dir())
             .cloned()
             .or_else(|| {
                 self.buffer
@@ -1103,60 +949,24 @@ impl Glyph {
             .unwrap_or_else(|| PathBuf::from("."))
     }
 
-    /// The single Open overlay — files, folders, places and a workspace-wide
-    /// search as you type.
-    fn open_browser(&mut self) {
-        let dir = self.browse_root();
-        self.switcher.open = false;
+    /// Open the one project search — Ctrl+O, Ctrl+Shift+O and Ctrl+P all
+    /// land here. No tree: just a field over the indexed workspace.
+    fn open_finder(&mut self) {
         self.palette.open = false;
         self.save_as.open = false;
         self.search.close_all();
-        self.browser = BrowserState {
-            open: true,
-            dir,
-            focus: true,
-            ..Default::default()
-        };
-        self.reload_dir();
-        self.rebuild_rows();
-        self.select_first_entry();
+        self.finder.open = true;
+        self.finder.query.clear();
+        self.finder.selected = 0;
+        self.finder.focus = true;
+        self.finder.scroll_to_selected = false;
+        self.finder_cache = None;
     }
 
-    /// Read the current directory: folders then files, alphabetical.
-    fn reload_dir(&mut self) {
-        let dir = self.browser.dir.clone();
-        let mut dirs: Vec<BrowseEntry> = Vec::new();
-        let mut files: Vec<BrowseEntry> = Vec::new();
-
-        if let Ok(read) = std::fs::read_dir(&dir) {
-            for entry in read.flatten() {
-                let path = entry.path();
-                let Ok(name) = entry.file_name().into_string() else {
-                    continue;
-                };
-                let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-                let item = BrowseEntry { name, path, is_dir };
-                if is_dir {
-                    dirs.push(item);
-                } else {
-                    files.push(item);
-                }
-            }
-        }
-        let by_name =
-            |a: &BrowseEntry, b: &BrowseEntry| a.name.to_lowercase().cmp(&b.name.to_lowercase());
-        dirs.sort_by(by_name);
-        files.sort_by(by_name);
-
-        let mut entries = dirs;
-        entries.append(&mut files);
-        self.browser.entries = entries;
-        self.browser.rows_key = None;
-    }
-
-    /// An existing directory spelled out in the filter (`C:\…`, `~\…`, `~`).
-    fn browser_path_target(&self) -> Option<PathBuf> {
-        let raw = self.browser.filter.trim();
+    /// An absolute or `~`-anchored path that exists, and whether it is a
+    /// folder. Relative text is a query, not a path.
+    fn typed_path_target(&self) -> Option<(PathBuf, bool)> {
+        let raw = self.finder.query.trim();
         if raw.is_empty() {
             return None;
         }
@@ -1173,389 +983,255 @@ impl Glyph {
             as_path
         };
         let target = target.canonicalize().unwrap_or(target);
-        target.is_dir().then_some(target)
-    }
-
-    /// Build the visible rows: typed path, parent, this folder's matches, and
-    /// workspace matches below a divider. Cached per (dir, filter).
-    fn rebuild_rows(&mut self) {
-        let key = (self.browser.dir.clone(), self.browser.filter.clone());
-        if self.browser.rows_key.as_ref() == Some(&key) {
-            return;
-        }
-        let raw = self.browser.filter.trim().to_string();
-        let filtering = !raw.is_empty();
-        let dir = self.browser.dir.clone();
-
-        let parent = dir.parent().filter(|p| *p != dir).map(|p| {
-            let name = p
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| clean_path_display(p));
-            BrowserRow::Parent {
-                name,
-                path: p.to_path_buf(),
-            }
-        });
-
-        // This folder's entries.
-        let mut local: Vec<(i64, String, BrowserRow)> = Vec::new();
-        for entry in &self.browser.entries {
-            let row = if entry.is_dir {
-                BrowserRow::Dir {
-                    name: entry.name.clone(),
-                    path: entry.path.clone(),
-                }
-            } else {
-                BrowserRow::File {
-                    name: entry.name.clone(),
-                    path: entry.path.clone(),
-                }
-            };
-            if filtering {
-                if let Some(score) = glyph_core::workspace::fuzzy_score(&entry.name, &raw) {
-                    local.push((score, entry.name.to_lowercase(), row));
-                }
-            } else {
-                // Dot entries stay out of the way until you look for them.
-                if entry.name.starts_with('.') {
-                    continue;
-                }
-                local.push((0, entry.name.to_lowercase(), row));
-            }
-        }
-        if filtering {
-            local.sort_by(|(sa, na, _), (sb, nb, _)| sb.cmp(sa).then_with(|| na.cmp(nb)));
-        }
-
-        let mut rows: Vec<BrowserRow> = Vec::new();
-        if let Some(path) = self.browser_path_target() {
-            rows.push(BrowserRow::GoTo { path });
-        }
-        if !filtering {
-            if let Some(parent) = parent.clone() {
-                rows.push(parent);
-            }
-        }
-        rows.extend(local.into_iter().map(|(_, _, row)| row));
-
-        // Workspace-wide matches, below a divider. Never a dump: only after
-        // typing, capped, and skipping files already listed here.
-        if filtering {
-            let mut hits: Vec<BrowserRow> = Vec::new();
-            if let Some(index) = self.workspace.as_ref() {
-                for found in index.search(&raw, &self.recent, unix_now(), 12) {
-                    if found.path.parent() == Some(dir.as_path()) {
-                        continue;
-                    }
-                    if hits.iter().any(|row| match row {
-                        BrowserRow::WorkspaceFile { path, .. } => *path == found.path,
-                        _ => false,
-                    }) {
-                        continue;
-                    }
-                    hits.push(BrowserRow::WorkspaceFile {
-                        display: found.display,
-                        path: found.path,
-                    });
-                    if hits.len() == 8 {
-                        break;
-                    }
-                }
-            }
-            if !hits.is_empty() {
-                rows.push(BrowserRow::Section("workspace"));
-                rows.extend(hits);
-            }
-            if let Some(parent) = parent {
-                rows.push(parent);
-            }
-        }
-
-        self.browser.rows = rows;
-        self.browser.rows_key = Some(key);
-    }
-
-    fn browser_rows_len(&self) -> usize {
-        self.browser.rows.len()
-    }
-
-    fn select_first_entry(&mut self) {
-        self.browser.selected = self
-            .browser
-            .rows
-            .iter()
-            .position(|row| {
-                matches!(
-                    row,
-                    BrowserRow::Dir { .. }
-                        | BrowserRow::File { .. }
-                        | BrowserRow::WorkspaceFile { .. }
-                        | BrowserRow::GoTo { .. }
-                )
-            })
-            .unwrap_or(0);
-    }
-
-    /// Move the highlight, skipping non-selectable section rows.
-    fn browser_move_selection(&mut self, delta: isize) {
-        let len = self.browser_rows_len();
-        if len == 0 {
-            return;
-        }
-        let mut index = self.browser.selected as isize;
-        for _ in 0..len {
-            index = (index + delta).rem_euclid(len as isize);
-            if self
-                .browser
-                .rows
-                .get(index as usize)
-                .is_some_and(BrowserRow::is_selectable)
-            {
-                self.browser.selected = index as usize;
-                self.browser.scroll_to_selected = true;
-                return;
-            }
-        }
-        // Only sections in the list: nothing to select.
-    }
-
-    fn browser_enter_dir(&mut self, dir: PathBuf) {
-        if dir == self.browser.dir {
-            if !self.browser.filter.is_empty() {
-                self.browser.filter.clear();
-                self.browser.rows_key = None;
-                self.rebuild_rows();
-                self.select_first_entry();
-            }
-            return;
-        }
-        self.browser.dir = dir;
-        self.browser.filter.clear();
-        self.browser.focus = true;
-        self.reload_dir();
-        self.rebuild_rows();
-        self.select_first_entry();
-    }
-
-    /// One level up, landing the selection on the folder we came from.
-    fn browser_go_up(&mut self) -> bool {
-        let Some(parent) = self.browser.dir.parent().map(Path::to_path_buf) else {
-            return false;
-        };
-        if parent == self.browser.dir {
-            return false;
-        }
-        let came_from = self
-            .browser
-            .dir
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned());
-        self.browser.dir = parent;
-        self.browser.filter.clear();
-        self.browser.focus = true;
-        self.reload_dir();
-        self.rebuild_rows();
-        if let Some(name) = came_from {
-            if let Some(row) = self
-                .browser
-                .rows
-                .iter()
-                .position(|row| matches!(row, BrowserRow::Dir { name: n, .. } if *n == name))
-            {
-                self.browser.selected = row;
-            }
-        }
-        self.browser.scroll_to_selected = true;
-        true
-    }
-
-    /// What activating a row does: folders navigate, files open.
-    fn browser_activate(&mut self, row: usize) {
-        match self.browser.rows.get(row).cloned() {
-            Some(BrowserRow::GoTo { path })
-            | Some(BrowserRow::Parent { path, .. })
-            | Some(BrowserRow::Dir { path, .. }) => self.browser_enter_dir(path),
-            Some(BrowserRow::File { path, .. }) | Some(BrowserRow::WorkspaceFile { path, .. }) => {
-                self.browser.open = false;
-                self.open_file(path);
-            }
-            Some(BrowserRow::Section(_)) | None => {}
-        }
-    }
-
-    /// Browser key handling. Navigation is deliberately independent of the
-    /// filter field: with an empty filter the arrows behave like a file
-    /// manager (`←` up, `→` in), so the footer can promise what happens.
-    fn update_browser(&mut self, ui: &mut egui::Ui) {
-        if !self.browser.open {
-            return;
-        }
-        self.rebuild_rows();
-        let count = self.browser_rows_len();
-        self.browser.selected = if count == 0 {
-            0
+        if target.is_dir() {
+            Some((target, true))
+        } else if target.is_file() {
+            Some((target, false))
         } else {
-            self.browser.selected.min(count - 1)
-        };
+            None
+        }
+    }
 
-        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-            self.browser.open = false;
-            return;
+    /// Project-relative display where possible, absolute otherwise.
+    fn path_display(&self, path: &Path) -> String {
+        if let Some(root) = &self.workspace_root {
+            if let Ok(relative) = path.strip_prefix(root) {
+                let mut out = String::new();
+                for component in relative.components() {
+                    if !out.is_empty() {
+                        out.push('/');
+                    }
+                    out.push_str(&component.as_os_str().to_string_lossy());
+                }
+                if !out.is_empty() {
+                    return out;
+                }
+            }
+        }
+        clean_path_display(path).replace('\\', "/")
+    }
+
+    /// Rows for the current query, cached per query.
+    ///
+    /// Typing searches every file and folder in the indexed workspace at any
+    /// depth, then recent files and recent workspaces. An empty query shows
+    /// only recents — never a dump of the tree.
+    fn finder_rows(&mut self) -> Vec<FinderRow> {
+        let query = self.finder.query.clone();
+        if let Some((cached, rows)) = &self.finder_cache {
+            if *cached == query {
+                return rows.clone();
+            }
         }
 
-        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
-            self.browser_move_selection(1);
-        }
-        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
-            self.browser_move_selection(-1);
-        }
+        let q = query.trim().to_string();
+        let typed = self.typed_path_target();
+        let mut rows: Vec<FinderRow> = Vec::new();
 
-        let mods = ui.input(|i| i.modifiers);
-        let bare = !(mods.ctrl || mods.alt || mods.shift || mods.command || mods.mac_cmd);
-        let alt_up = mods.alt && ui.input(|i| i.key_pressed(Key::ArrowUp));
-        let alt_left = mods.alt && ui.input(|i| i.key_pressed(Key::ArrowLeft));
-        let left = bare && ui.input(|i| i.key_pressed(Key::ArrowLeft));
-        let backspace_up =
-            bare && self.browser.filter.is_empty() && ui.input(|i| i.key_pressed(Key::Backspace));
-        if alt_up || alt_left || backspace_up || (left && self.browser.filter.is_empty()) {
-            if alt_left {
-                ui.input_mut(|i| {
-                    i.consume_key(
-                        Modifiers {
-                            alt: true,
-                            ..Modifiers::NONE
-                        },
-                        Key::ArrowLeft,
-                    )
+        if q.is_empty() {
+            for entry in self.recent.iter().take(8) {
+                rows.push(FinderRow::File {
+                    display: self.path_display(&entry.path),
+                    path: entry.path.clone(),
+                    score: 0,
                 });
             }
-            self.browser_go_up();
+            for workspace in self.recent_workspaces.iter().take(6) {
+                rows.push(FinderRow::Workspace {
+                    display: workspace_label(workspace),
+                    path: workspace.clone(),
+                    score: 0,
+                });
+            }
+        } else {
+            let now = unix_now();
+            if let Some(index) = self.workspace.as_ref() {
+                for found in index.search(&q, &self.recent, now, 10) {
+                    rows.push(FinderRow::File {
+                        display: found.display,
+                        path: found.path,
+                        score: found.score,
+                    });
+                }
+                for dir in index.search_dirs(&q, 4) {
+                    rows.push(FinderRow::Dir {
+                        display: dir.display,
+                        path: dir.path,
+                        score: dir.score,
+                    });
+                }
+            } else {
+                // Indexing (or no workspace): recents still answer.
+                for entry in &self.recent {
+                    let display = self.path_display(&entry.path);
+                    if let Some(score) = glyph_core::workspace::fuzzy_score(&display, &q) {
+                        rows.push(FinderRow::File {
+                            display,
+                            path: entry.path.clone(),
+                            score,
+                        });
+                    }
+                }
+            }
+            for workspace in &self.recent_workspaces {
+                let label = workspace_label(workspace);
+                let score = glyph_core::workspace::fuzzy_score(&label, &q).or_else(|| {
+                    glyph_core::workspace::fuzzy_score(&clean_path_display(workspace), &q)
+                });
+                if let Some(score) = score {
+                    rows.push(FinderRow::Workspace {
+                        display: label,
+                        path: workspace.clone(),
+                        score,
+                    });
+                }
+            }
+            rows.sort_by(|a, b| {
+                b.score()
+                    .cmp(&a.score())
+                    .then_with(|| a.display().cmp(&b.display()))
+            });
+        }
+
+        // A typed path is always the first, explicit answer; never duplicate
+        // it with a fuzzy hit.
+        if let Some((path, is_dir)) = typed {
+            rows.retain(|row| row.path() != path);
+            rows.insert(0, FinderRow::GoTo { path, is_dir });
+        }
+
+        let mut seen: Vec<PathBuf> = Vec::new();
+        rows.retain(|row| {
+            let path = row.path();
+            if seen.iter().any(|p| p == path) {
+                false
+            } else {
+                seen.push(path.to_path_buf());
+                true
+            }
+        });
+        rows.truncate(FINDER_LIMIT);
+
+        self.finder_cache = Some((query, rows.clone()));
+        rows
+    }
+
+    fn finder_activate(&mut self, row: usize) {
+        let Some(item) = self.finder_rows().get(row).cloned() else {
+            return;
+        };
+        self.finder.open = false;
+        match item {
+            FinderRow::File { path, .. } => self.open_file(path),
+            FinderRow::Dir { path, .. } | FinderRow::Workspace { path, .. } => {
+                self.set_workspace(path)
+            }
+            FinderRow::GoTo { path, is_dir } => {
+                if is_dir {
+                    self.set_workspace(path);
+                } else {
+                    self.open_file(path);
+                }
+            }
+        }
+    }
+
+    fn finder_use_as_workspace(&mut self) {
+        let Some(item) = self.finder_rows().get(self.finder.selected).cloned() else {
+            return;
+        };
+        let target = match item {
+            FinderRow::Dir { path, .. } | FinderRow::Workspace { path, .. } => Some(path),
+            FinderRow::File { path, .. } => path.parent().map(Path::to_path_buf),
+            FinderRow::GoTo { path, is_dir } => {
+                if is_dir {
+                    Some(path)
+                } else {
+                    path.parent().map(Path::to_path_buf)
+                }
+            }
+        };
+        if let Some(dir) = target {
+            self.finder.open = false;
+            self.set_workspace(dir);
+        }
+    }
+
+    /// Finder keyboard: up/down, Enter opens or adopts, Ctrl+Enter adopts the
+    /// containing folder, Esc closes.
+    fn update_finder(&mut self, ui: &mut egui::Ui) {
+        if !self.finder.open {
+            return;
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.finder.open = false;
             return;
         }
 
-        // → steps into the selected folder while the filter is empty; with
-        // text in the field it stays a text caret key.
-        let right = bare && ui.input(|i| i.key_pressed(Key::ArrowRight));
-        if right && self.browser.filter.is_empty() {
-            if let Some(BrowserRow::Dir { path, .. }) | Some(BrowserRow::Parent { path, .. }) =
-                self.browser.rows.get(self.browser.selected)
-            {
-                let path = path.clone();
-                self.browser_enter_dir(path);
+        let count = self.finder_rows().len();
+        if count > 0 {
+            self.finder.selected = self.finder.selected.min(count - 1);
+            if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+                self.finder.selected = (self.finder.selected + 1) % count;
+                self.finder.scroll_to_selected = true;
             }
-            return;
+            if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+                self.finder.selected = (self.finder.selected + count - 1) % count;
+                self.finder.scroll_to_selected = true;
+            }
         }
 
         if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Enter)) {
-            let target = match self.browser.rows.get(self.browser.selected) {
-                Some(BrowserRow::Dir { path, .. })
-                | Some(BrowserRow::Parent { path, .. })
-                | Some(BrowserRow::GoTo { path }) => path.clone(),
-                _ => self.browser.dir.clone(),
-            };
-            self.browser.open = false;
-            self.set_workspace(target);
-            self.open_switcher();
+            self.finder_use_as_workspace();
             return;
         }
-
         if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
-            self.browser_activate(self.browser.selected);
+            self.finder_activate(self.finder.selected);
         }
-    }
-
-    /// Places reachable in one click: workspace, home, desktop, downloads,
-    /// then the drives.
-    fn browser_places(&self) -> Vec<(String, PathBuf)> {
-        let mut out: Vec<(String, PathBuf)> = Vec::new();
-        let mut seen: Vec<PathBuf> = Vec::new();
-        let home = dirs::home_dir();
-        let candidates: [(&str, Option<PathBuf>); 4] = [
-            ("workspace", self.workspace_root.clone()),
-            ("home", home.clone()),
-            ("desktop", home.as_ref().map(|h| h.join("Desktop"))),
-            ("downloads", home.as_ref().map(|h| h.join("Downloads"))),
-        ];
-        for (label, path) in candidates {
-            let Some(path) = path else { continue };
-            if path.is_dir() && !seen.contains(&path) {
-                seen.push(path.clone());
-                out.push((label.to_string(), path));
-            }
-        }
-        for letter in b'C'..=b'Z' {
-            let drive = PathBuf::from(format!("{}:\\", letter as char));
-            if drive.is_dir() && !seen.contains(&drive) {
-                seen.push(drive.clone());
-                out.push((format!("{}:", letter as char), drive));
-            }
-        }
-        out
     }
 
     #[allow(deprecated)]
-    fn show_browser(&mut self, ctx: &egui::Context) {
-        if !self.browser.open {
+    fn show_finder(&mut self, ctx: &egui::Context) {
+        if !self.finder.open {
             return;
         }
-        self.rebuild_rows();
-        let count = self.browser_rows_len();
-        self.browser.selected = if count == 0 {
+        let rows = self.finder_rows();
+        let count = rows.len();
+        self.finder.selected = if count == 0 {
             0
         } else {
-            self.browser.selected.min(count - 1)
+            self.finder.selected.min(count - 1)
         };
 
-        let focus = self.browser.focus;
-        self.browser.focus = false;
-        let places = self.browser_places();
-        let current_dir = self.browser.dir.clone();
-
-        let mut clicked: Option<usize> = None;
-        let mut activated: Option<usize> = None;
-        let mut nav: Option<PathBuf> = None;
-        let mut place: Option<PathBuf> = None;
-        let mut as_workspace: Option<PathBuf> = None;
-        let mut filter_changed = false;
+        let focus = self.finder.focus;
+        self.finder.focus = false;
+        let indexing = self.workspace_root.is_some() && self.workspace.is_none();
+        let has_workspace = self.workspace_root.is_some();
+        let hint = match self.workspace_root.as_ref().and_then(|p| p.file_name()) {
+            Some(name) => format!("Search {}…", name.to_string_lossy()),
+            None => "Search this project…".to_string(),
+        };
+        let searching = !self.finder.query.trim().is_empty();
 
         let theme = self.theme.clone();
-        let browser = &mut self.browser;
         let row_h = (theme.font_size * 1.6).max(30.0);
         let accent_soft = row_accent(&theme);
+        let mut clicked: Option<usize> = None;
+        let finder = &mut self.finder;
 
         let frame = theme.modal_frame();
-        let area = egui::Modal::default_area(egui::Id::new("glyph-browser"))
-            .anchor(egui::Align2::CENTER_TOP, [0.0, 72.0]);
-        egui::Modal::new(egui::Id::new("glyph-browser"))
+        let area = egui::Modal::default_area(egui::Id::new("glyph-finder"))
+            .anchor(egui::Align2::CENTER_TOP, [0.0, 96.0]);
+        egui::Modal::new(egui::Id::new("glyph-finder"))
             .area(area)
             .backdrop_color(faded_backdrop(&theme, 150.0, 1.0))
             .frame(frame)
             .show(ctx, |ui| {
                 let screen = ctx.content_rect();
-                let width = 720.0_f32.min(screen.width() - 48.0);
-                let list_max = (row_h * 9.0).min(screen.height() - 300.0).max(row_h * 3.0);
+                let width = 640.0_f32.min(screen.width() - 40.0);
                 ui.set_width(width);
 
-                // Breadcrumbs + the workspace action.
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    let chip_w = 120.0;
-                    if let Some(target) =
-                        breadcrumb(ui, &theme, &browser.dir, ui.available_width() - chip_w)
-                    {
-                        nav = Some(target);
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if browser_chip(ui, &theme, "set workspace", false).clicked() {
-                            as_workspace = Some(browser.dir.clone());
-                        }
-                    });
-                });
-                ui.add_space(10.0);
-
-                // Search field with its own calm frame.
-                let field_id = egui::Id::new("glyph-browser-filter");
+                let field_id = egui::Id::new("glyph-finder-query");
                 let focused = ui.memory(|m| m.has_focus(field_id));
                 let field_stroke = if focused {
                     egui::Stroke::new(1.0, theme.accent)
@@ -1570,14 +1246,14 @@ impl Glyph {
                         130,
                     ))
                     .stroke(field_stroke)
-                    .corner_radius(8)
-                    .inner_margin(egui::Margin::symmetric(12, 9))
+                    .corner_radius(9)
+                    .inner_margin(egui::Margin::symmetric(14, 10))
                     .show(ui, |ui| {
                         let response = ui.add(
-                            TextEdit::singleline(&mut browser.filter)
+                            TextEdit::singleline(&mut finder.query)
                                 .id(field_id)
                                 .font(theme.font_id())
-                                .hint_text("Filter this folder, or type a path…")
+                                .hint_text(hint)
                                 .frame(egui::Frame::NONE)
                                 .margin(egui::Margin::ZERO)
                                 .desired_width(f32::INFINITY),
@@ -1586,32 +1262,30 @@ impl Glyph {
                             response.request_focus();
                         }
                         if response.changed() {
-                            filter_changed = true;
-                            browser.rows_key = None;
-                            browser.selected = 0;
-                            browser.scroll_to_selected = true;
+                            finder.selected = 0;
+                            finder.scroll_to_selected = true;
                         }
                     });
                 ui.add_space(8.0);
 
-                // Places: one click to anywhere useful. Kept visible while
-                // filtering too, so the overlay never changes height.
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                    for (label, path) in &places {
-                        let active = *path == current_dir;
-                        if browser_chip(ui, &theme, label, active).clicked() {
-                            place = Some(path.clone());
-                        }
-                    }
-                });
-                ui.add_space(6.0);
+                if indexing {
+                    ui.label(
+                        egui::RichText::new("Indexing workspace…")
+                            .font(egui::FontId::monospace(11.0))
+                            .color(theme.muted),
+                    );
+                    ui.add_space(4.0);
+                }
 
                 if count == 0 {
-                    let message = if browser.filter.trim().is_empty() {
-                        "This folder is empty"
+                    let message = if !searching {
+                        if has_workspace {
+                            "Start typing to search this project"
+                        } else {
+                            "No workspace — type a folder path and press Enter"
+                        }
                     } else {
-                        "No matches — type a path, or press ← to go up"
+                        "No matches in this project"
                     };
                     ui.label(
                         egui::RichText::new(message)
@@ -1619,86 +1293,70 @@ impl Glyph {
                             .color(theme.muted),
                     );
                 } else {
-                    egui::ScrollArea::vertical().max_height(list_max).show_rows(
-                        ui,
-                        row_h,
-                        count,
-                        |ui, range| {
+                    egui::ScrollArea::vertical()
+                        .max_height(row_h * 8.0)
+                        .show_rows(ui, row_h, count, |ui, range| {
+                            let char_w = ui.fonts_mut(|f| f.glyph_width(&theme.font_id(), 'M'));
+                            let budget = ((ui.available_width() / char_w).floor() as usize)
+                                .saturating_sub(10)
+                                .max(16);
                             for row in range {
-                                let selected = row == browser.selected;
-                                let item = &browser.rows[row];
-                                if let BrowserRow::Section(label) = item {
-                                    browser_section_row(ui, label, row_h, &theme);
-                                    continue;
-                                }
+                                let selected = row == finder.selected;
+                                let item = &rows[row];
                                 let (job, tag) = match item {
-                                    BrowserRow::GoTo { path } => {
+                                    FinderRow::File { display, path, .. } => (
+                                        file_result_job(display, &finder.query, &theme, budget),
+                                        ext_tag(path),
+                                    ),
+                                    FinderRow::Dir { display, .. }
+                                    | FinderRow::Workspace { display, .. } => {
                                         let mut job = egui::text::LayoutJob::default();
                                         job.append(
-                                            "go to  ",
+                                            "›  ",
                                             0.0,
                                             egui::text::TextFormat::simple(
-                                                egui::FontId::monospace(theme.font_size - 2.0),
+                                                theme.font_id(),
                                                 theme.accent,
                                             ),
                                         );
+                                        append_highlighted(
+                                            &mut job,
+                                            display,
+                                            &finder.query,
+                                            &theme,
+                                        );
+                                        (job, Some("workspace".to_string()))
+                                    }
+                                    FinderRow::GoTo { path, is_dir } => {
+                                        let mut job = egui::text::LayoutJob::default();
                                         job.append(
-                                            &clean_path_display(path),
+                                            "→  ",
+                                            0.0,
+                                            egui::text::TextFormat::simple(
+                                                theme.font_id(),
+                                                theme.accent,
+                                            ),
+                                        );
+                                        let shown = clean_path_display(path).replace('\\', "/");
+                                        job.append(
+                                            &fit_head(&shown, budget),
                                             0.0,
                                             egui::text::TextFormat::simple(
                                                 theme.font_id(),
                                                 theme.fg,
                                             ),
                                         );
-                                        (job, None)
-                                    }
-                                    BrowserRow::Parent { name, .. }
-                                    | BrowserRow::Dir { name, .. } => {
-                                        let mut job = egui::text::LayoutJob::default();
-                                        let glyph = if matches!(item, BrowserRow::Parent { .. }) {
-                                            "↑  "
-                                        } else {
-                                            "›  "
-                                        };
-                                        job.append(
-                                            glyph,
-                                            0.0,
-                                            egui::text::TextFormat::simple(
-                                                theme.font_id(),
-                                                theme.accent,
-                                            ),
-                                        );
-                                        append_highlighted(&mut job, name, &browser.filter, &theme);
-                                        (job, None)
-                                    }
-                                    BrowserRow::File { name, path } => {
-                                        let mut job = egui::text::LayoutJob::default();
-                                        job.append(
-                                            "   ",
-                                            0.0,
-                                            egui::text::TextFormat::simple(
-                                                theme.font_id(),
-                                                theme.muted,
-                                            ),
-                                        );
-                                        append_highlighted(&mut job, name, &browser.filter, &theme);
-                                        (job, ext_tag(path))
-                                    }
-                                    BrowserRow::WorkspaceFile { display, path } => {
-                                        let char_w =
-                                            ui.fonts_mut(|f| f.glyph_width(&theme.font_id(), 'M'));
-                                        let budget = ((ui.available_width() / char_w).floor()
-                                            as usize)
-                                            .saturating_sub(10)
-                                            .max(16);
                                         (
-                                            file_row_text(display, &theme, false, budget),
-                                            ext_tag(path),
+                                            job,
+                                            Some(if *is_dir {
+                                                "workspace".to_string()
+                                            } else {
+                                                "open".to_string()
+                                            }),
                                         )
                                     }
-                                    BrowserRow::Section(_) => continue,
                                 };
-                                let response = browser_list_row(
+                                let response = finder_result_row(
                                     ui,
                                     job,
                                     tag.as_deref(),
@@ -1707,72 +1365,57 @@ impl Glyph {
                                     &theme,
                                     accent_soft,
                                 );
-                                if selected && browser.scroll_to_selected {
+                                if selected && finder.scroll_to_selected {
                                     response.scroll_to_me(Some(egui::Align::Center));
                                 }
-                                if response.double_clicked() {
-                                    clicked = Some(row);
-                                    activated = Some(row);
-                                } else if response.clicked() {
+                                if response.clicked() {
                                     clicked = Some(row);
                                 }
                             }
-                        },
-                    );
-                    browser.scroll_to_selected = false;
+                        });
+                    finder.scroll_to_selected = false;
                 }
 
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     key_hint(ui, &theme, "↵", "open");
-                    key_hint(ui, &theme, "←", "up");
-                    key_hint(ui, &theme, "→", "in");
                     key_hint(ui, &theme, "Ctrl+↵", "workspace");
                     key_hint(ui, &theme, "esc", "close");
                 });
             });
 
-        if filter_changed {
-            self.rebuild_rows();
-            self.select_first_entry();
-        }
-        if let Some(target) = nav.or(place) {
-            self.browser_enter_dir(target);
-        }
-        if let Some(target) = as_workspace {
-            self.browser.open = false;
-            self.set_workspace(target);
-            self.open_switcher();
-        }
         if let Some(row) = clicked {
-            self.browser.selected = row;
-        }
-        if let Some(row) = activated {
-            self.browser_activate(row);
+            self.finder.selected = row;
+            self.finder_activate(row);
         }
     }
 
-    /// Start indexing a workspace silently (restore, or via pick_workspace).
+    /// Start indexing a workspace: persist it as recent, clear the previous
+    /// index, and scan in the background.
     fn set_workspace(&mut self, root: PathBuf) {
         self.workspace_root = Some(root.clone());
         self.workspace = None;
         self.workspace_error = None;
-        self.workspace_worker.scan(root);
+        self.workspace_worker.scan(root.clone());
+        self.record_workspace(root);
+        self.finder_cache = None;
         save_session(self);
     }
 
-    fn open_switcher(&mut self) {
-        self.switcher.open = true;
-        self.switcher.query.clear();
-        self.switcher.selected = 0;
-        self.switcher.focus_query = true;
+    /// Remember a workspace for the finder's empty state and fuzzy matches.
+    fn record_workspace(&mut self, path: PathBuf) {
+        let path = path.canonicalize().unwrap_or(path);
+        self.recent_workspaces.retain(|known| known != &path);
+        self.recent_workspaces.insert(0, path);
+        self.recent_workspaces.truncate(WORKSPACE_HISTORY);
+        persist_workspaces_in(self.settings_dir.as_deref(), &self.recent_workspaces);
     }
 
     // ---- command palette ----------------------------------------------------
 
     fn open_palette(&mut self) {
-        self.switcher.open = false;
+        self.finder.open = false;
         self.search.close_all();
         self.palette.open = true;
         self.palette.query.clear();
@@ -2084,7 +1727,7 @@ impl Glyph {
         self.editor.goto_char(caret);
         self.last_edit = Some(Instant::now());
         self.search.close_all();
-        self.switcher.open = false;
+        self.finder.open = false;
         self.error = Some(format!("Replaced {count} occurrence(s) — Ctrl+Z undoes"));
     }
 
@@ -2526,215 +2169,6 @@ impl Glyph {
         persist_recent_in(self.settings_dir.as_deref(), &self.recent);
     }
 
-    /// Switcher entries, cached per query. Empty query = the workspace's
-    /// top-level folders plus recently opened files; a query matches both
-    /// folders and files so you can drill down a tree with the keyboard.
-    fn switch_entries(&mut self) -> Vec<SwitchEntry> {
-        let query = self.switcher.query.clone();
-        if let Some((cached_q, cached)) = &self.switcher_cache {
-            if *cached_q == query {
-                return cached.clone();
-            }
-        }
-
-        let mut entries: Vec<SwitchEntry> = Vec::new();
-        if let Some(index) = self.workspace.as_ref() {
-            let trimmed = query.trim();
-            if trimmed.is_empty() {
-                for dir in index.search_dirs("", 8) {
-                    entries.push(SwitchEntry::Dir {
-                        display: dir.display,
-                        path: dir.path,
-                        score: 0,
-                    });
-                }
-                // Recent files first, then nothing else: a focused landing view.
-                for recent in &self.recent {
-                    if entries.len() >= SWITCHER_LIMIT {
-                        break;
-                    }
-                    if let Some(file) = index.files().iter().find(|f| f.path == recent.path) {
-                        entries.push(SwitchEntry::File(FileMatch {
-                            path: file.path.clone(),
-                            display: file.display.clone(),
-                            score: 0,
-                        }));
-                    }
-                }
-            } else {
-                for dir in index.search_dirs(trimmed, 6) {
-                    entries.push(SwitchEntry::Dir {
-                        display: dir.display,
-                        path: dir.path,
-                        score: dir.score,
-                    });
-                }
-                for file in index.search(trimmed, &self.recent, unix_now(), SWITCHER_LIMIT) {
-                    entries.push(SwitchEntry::File(file));
-                }
-                entries.truncate(SWITCHER_LIMIT);
-            }
-        }
-        self.switcher_cache = Some((query, entries.clone()));
-        entries
-    }
-
-    fn update_switcher_keys(&mut self, ui: &mut egui::Ui) -> Option<PathBuf> {
-        if !self.switcher.open {
-            return None;
-        }
-        let escape = ui.input(|i| i.key_pressed(Key::Escape));
-        if escape {
-            ui.input_mut(|i| {
-                let modifiers = i.modifiers;
-                i.consume_key(modifiers, Key::Escape)
-            });
-            self.switcher.open = false;
-            return None;
-        }
-
-        let down = ui.input_mut(|i| {
-            let modifiers = i.modifiers;
-            i.consume_key(modifiers, Key::ArrowDown)
-        });
-        let up = ui.input_mut(|i| {
-            let modifiers = i.modifiers;
-            i.consume_key(modifiers, Key::ArrowUp)
-        });
-        let enter = ui.input_mut(|i| {
-            let modifiers = i.modifiers;
-            i.consume_key(modifiers, Key::Enter)
-        });
-
-        let entries = self.switch_entries();
-        if down && !entries.is_empty() {
-            self.switcher.selected = (self.switcher.selected + 1).min(entries.len() - 1);
-        } else if up {
-            self.switcher.selected = self.switcher.selected.saturating_sub(1);
-        }
-        if enter {
-            match entries.get(self.switcher.selected) {
-                Some(SwitchEntry::Dir { display, .. }) => {
-                    // Drill in: the folder becomes the query prefix.
-                    self.switcher.query = display.clone();
-                    self.switcher.selected = 0;
-                    self.switcher_cache = None;
-                }
-                Some(SwitchEntry::File(file)) => {
-                    return Some(file.path.clone());
-                }
-                None => {}
-            }
-        }
-        None
-    }
-
-    #[allow(deprecated)] // egui Modal/TextEdit currently need stable Id values
-    fn show_switcher(&mut self, ctx: &egui::Context) -> Option<PathBuf> {
-        if !self.switcher.open {
-            return None;
-        }
-        let entries = self.switch_entries();
-        self.switcher.selected = if entries.is_empty() {
-            0
-        } else {
-            self.switcher.selected.min(entries.len() - 1)
-        };
-
-        let mut chosen = None;
-        let mut drill: Option<String> = None;
-        let frame = self.theme.modal_frame();
-        egui::Modal::new(egui::Id::new("glyph-file-switcher"))
-            .backdrop_color(Color32::from_black_alpha(150))
-            .frame(frame)
-            .show(ctx, |ui| {
-                ui.set_width(590.0);
-                let title = match self.workspace_root.as_ref().and_then(|p| p.file_name()) {
-                    Some(ws) => format!("Find a file — {}", ws.to_string_lossy()),
-                    None => "Find a file".to_string(),
-                };
-                ui.label(egui::RichText::new(title).small().color(self.theme.muted));
-                ui.add_space(8.0);
-                let response = ui.add(
-                    TextEdit::singleline(&mut self.switcher.query)
-                        .id(egui::Id::new("glyph-file-query"))
-                        .font(self.theme.font_id())
-                        .hint_text("Type to search folders and files…")
-                        .desired_width(f32::INFINITY),
-                );
-                if self.switcher.focus_query {
-                    response.request_focus();
-                    self.switcher.focus_query = false;
-                }
-                ui.add_space(10.0);
-
-                if self.workspace.is_none() {
-                    let message = if let Some(error) = &self.workspace_error {
-                        error.as_str()
-                    } else if self.workspace_root.is_some() {
-                        "Indexing workspace…"
-                    } else {
-                        "Open a workspace with Ctrl+Shift+O"
-                    };
-                    ui.label(egui::RichText::new(message).color(self.theme.muted));
-                } else if entries.is_empty() {
-                    ui.label(
-                        egui::RichText::new("No matching folders or files").color(self.theme.muted),
-                    );
-                } else {
-                    let accent_soft = row_accent(&self.theme);
-                    let char_w = ui.fonts_mut(|f| f.glyph_width(&self.theme.font_id(), 'M'));
-                    for (index, entry) in entries.iter().enumerate() {
-                        let selected = index == self.switcher.selected;
-                        let display = entry.display();
-                        let budget = ((ui.available_width() / char_w).floor() as usize)
-                            .saturating_sub(4)
-                            .max(16);
-                        let job = match entry {
-                            SwitchEntry::Dir { .. } => {
-                                let mut job = egui::text::LayoutJob::default();
-                                job.append(
-                                    &fit_head(display, budget),
-                                    0.0,
-                                    egui::text::TextFormat::simple(
-                                        self.theme.font_id(),
-                                        self.theme.accent,
-                                    ),
-                                );
-                                job
-                            }
-                            SwitchEntry::File(_) => {
-                                file_row_text(display, &self.theme, selected, budget)
-                            }
-                        };
-                        let response = selectable_row(ui, job, selected, accent_soft, None);
-                        if response.clicked() {
-                            match entry {
-                                SwitchEntry::Dir { display, .. } => {
-                                    drill = Some(display.clone());
-                                }
-                                SwitchEntry::File(file) => {
-                                    chosen = Some(file.path.clone());
-                                }
-                            }
-                        }
-                    }
-                }
-                ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new("↑↓ select   ↵ open / enter folder   esc close")
-                        .small()
-                        .color(self.theme.muted),
-                );
-            });
-        if let Some(dir) = drill {
-            self.switcher.query = dir;
-            self.switcher.selected = 0;
-            self.switcher_cache = None;
-        }
-        chosen
-    }
-
     /// Write now (Ctrl+S, buffer switch, quit). Every write goes through the
     /// one worker queue: the older snapshot is guaranteed to land before this
     /// one, so an explicit flush can never be overwritten by a stale autosave.
@@ -2823,9 +2257,9 @@ impl Glyph {
     }
 
     fn open_save_as(&mut self) {
-        self.switcher.open = false;
+        self.finder.open = false;
         self.palette.open = false;
-        self.browser.open = false;
+        self.finder.open = false;
         self.search.close_all();
         let dir = self.browse_root();
         let name = self
@@ -3036,29 +2470,22 @@ impl Glyph {
         save_session(self);
     }
 
-    pub(crate) fn browser_open(&self) -> bool {
-        self.browser.open
+    pub(crate) fn finder_open(&self) -> bool {
+        self.finder.open
+    }
+
+    pub(crate) fn finder_results(&mut self) -> Vec<String> {
+        self.finder_rows().iter().map(FinderRow::display).collect()
+    }
+
+    pub(crate) fn set_finder_query(&mut self, query: &str) {
+        self.finder.query = query.to_string();
+        self.finder.selected = 0;
+        self.finder_cache = None;
     }
 
     pub(crate) fn find_open(&self) -> bool {
         self.search.find_open
-    }
-
-    pub(crate) fn browser_dir_display(&self) -> String {
-        self.browser.dir.display().to_string()
-    }
-
-    pub(crate) fn browser_visible_names(&mut self) -> Vec<String> {
-        self.rebuild_rows();
-        self.browser
-            .rows
-            .iter()
-            .filter_map(|row| match row {
-                BrowserRow::Dir { name, .. } | BrowserRow::File { name, .. } => Some(name.clone()),
-                BrowserRow::WorkspaceFile { display, .. } => Some(display.clone()),
-                _ => None,
-            })
-            .collect()
     }
 
     pub(crate) fn save_as_open(&self) -> bool {
@@ -3067,14 +2494,6 @@ impl Glyph {
 
     pub(crate) fn set_save_as_path(&mut self, path: &str) {
         self.save_as.path = path.to_string();
-    }
-
-    pub(crate) fn set_browser_filter(&mut self, filter: &str) {
-        self.browser.filter = filter.to_string();
-        self.browser.rows_key = None;
-        self.browser.selected = 0;
-        self.rebuild_rows();
-        self.select_first_entry();
     }
 
     pub(crate) fn run_reveal_command(&mut self) {
@@ -3129,22 +2548,15 @@ impl Glyph {
 
     pub(crate) fn start_workspace_for_test(&mut self, root: PathBuf) {
         self.set_workspace(root);
-        self.open_switcher();
+        self.open_finder();
     }
 
     pub(crate) fn workspace_ready(&self) -> bool {
         self.workspace.is_some()
     }
 
-    pub(crate) fn switcher_open(&self) -> bool {
-        self.switcher.open
-    }
-
-    pub(crate) fn switcher_results(&mut self) -> Vec<String> {
-        self.switch_entries()
-            .into_iter()
-            .map(|entry| entry.display().to_string())
-            .collect()
+    pub(crate) fn workspace_root_path(&self) -> Option<PathBuf> {
+        self.workspace_root.clone()
     }
 
     pub(crate) fn current_path(&self) -> Option<PathBuf> {
@@ -3208,29 +2620,29 @@ impl eframe::App for Glyph {
         };
         if modifiers.ctrl && modifiers.shift {
             if ui.input_mut(|i| i.consume_key(shift_ctrl, Key::F)) {
-                self.switcher.open = false;
+                self.finder.open = false;
                 self.search.open_ws();
             }
         } else if modifiers.ctrl && !modifiers.shift {
             if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::F)) {
-                self.switcher.open = false;
+                self.finder.open = false;
                 self.search.open_find();
             }
             if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::H)) {
-                self.switcher.open = false;
+                self.finder.open = false;
                 self.search.open_replace();
             }
             if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::G)) {
-                self.switcher.open = false;
+                self.finder.open = false;
                 self.search.open_goto();
             }
         }
         // Open is one overlay for files *and* folders. Ctrl+Shift+O stays as
         // an alias: same menu, no second concept to learn.
-        let open_pressed = ui.input_mut(|i| i.consume_key(shift_ctrl, Key::O))
-            || ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::O));
-        if open_pressed {
-            self.open_browser();
+        if ui.input_mut(|i| i.consume_key(shift_ctrl, Key::O)) {
+            self.open_finder();
+        } else if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::O)) {
+            self.open_finder();
         }
         // App-level shortcuts (the editor ignores them via the ctrl guard).
         if ui.input_mut(|i| i.consume_key(shift_ctrl, Key::S)) {
@@ -3241,14 +2653,13 @@ impl eframe::App for Glyph {
         if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Q)) {
             self.quit(ui.ctx());
         }
-        if !self.switcher.open
-            && !self.search.any_open()
+        if !self.search.any_open()
             && !self.palette.open
-            && !self.browser.open
             && !self.save_as.open
-            && ui.input(|i| i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(Key::P))
+            && !ui.input(|i| i.modifiers.shift)
+            && ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::P))
         {
-            self.open_switcher();
+            self.open_finder();
         }
         // Command palette: checked before the lenient Ctrl+P arm so
         // Ctrl+Shift+P is never swallowed by it.
@@ -3286,31 +2697,23 @@ impl eframe::App for Glyph {
                     self.workspace_root = Some(index.root().to_path_buf());
                     self.workspace = Some(index);
                     self.workspace_error = None;
-                    self.switcher.selected = 0;
+                    self.finder.selected = 0;
                     // Fresh index — any cached file results are stale.
-                    self.switcher_cache = None;
+                    self.finder_cache = None;
                     self.palette_cache = None;
                     // Workspace matches join the Open overlay once indexed.
-                    self.browser.rows_key = None;
                 }
                 Err(error) => self.workspace_error = Some(error),
             }
         }
 
-        if let Some(path) = self.update_switcher_keys(ui) {
-            self.switcher.open = false;
-            self.open_file(path);
-        }
-        self.update_browser(ui);
+        self.update_finder(ui);
         self.update_save_as(ui);
 
         // Borderless window: a whisper-thin strip at the top drags it.
         self.drag_strip(ui);
-        let overlay_open = self.switcher.open
-            || self.palette.open
-            || self.browser.open
-            || self.save_as.open
-            || self.search.any_open();
+        let overlay_open =
+            self.finder.open || self.palette.open || self.save_as.open || self.search.any_open();
         let find_markers = self.find_markers();
 
         let interaction = egui::CentralPanel::default()
@@ -3389,13 +2792,9 @@ impl eframe::App for Glyph {
             editor::clear_galleys(&mut self.editor);
         }
 
-        if let Some(path) = self.show_switcher(ui.ctx()) {
-            self.switcher.open = false;
-            self.open_file(path);
-        }
         self.show_search_overlays(ui.ctx());
         self.show_palette(ui.ctx());
-        self.show_browser(ui.ctx());
+        self.show_finder(ui.ctx());
         self.show_save_as(ui.ctx());
 
         // Alt+F4 / taskbar close: never lose the last keystrokes.
@@ -3521,6 +2920,33 @@ fn save_session(app: &Glyph) {
     }
     if let Ok(json) = serde_json::to_string_pretty(&session) {
         let _ = fs::save_atomic(&root.join("session.json"), &json);
+    }
+}
+
+fn load_workspaces_in(settings_dir: Option<&Path>) -> Vec<PathBuf> {
+    let Some(root) = config_root(settings_dir) else {
+        return Vec::new();
+    };
+    let Ok(bytes) = std::fs::read(root.join("workspaces.json")) else {
+        return Vec::new();
+    };
+    let paths: Vec<String> = serde_json::from_slice(&bytes).unwrap_or_default();
+    paths.into_iter().map(PathBuf::from).collect()
+}
+
+fn persist_workspaces_in(settings_dir: Option<&Path>, workspaces: &[PathBuf]) {
+    let Some(root) = config_root(settings_dir) else {
+        return;
+    };
+    if std::fs::create_dir_all(&root).is_err() {
+        return;
+    }
+    let paths: Vec<String> = workspaces
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    if let Ok(json) = serde_json::to_string_pretty(&paths) {
+        let _ = fs::save_atomic(&root.join("workspaces.json"), &json);
     }
 }
 

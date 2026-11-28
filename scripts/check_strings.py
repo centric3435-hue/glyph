@@ -9,10 +9,10 @@ import sys
 from pathlib import Path
 
 NEEDLES = {
-    "browser footer": "Ctrl+\u21b5",
-    "browser filter": "Filter this folder, or type a path",
-    "workspace action": "set workspace",
-    "switcher title": "Find a file",
+    "finder hint": "Search this project",
+    "finder empty": "No matches in this project",
+    "finder no workspace": "No workspace",
+    "finder workspace tag": "workspace",
 }
 
 CANDIDATES = [
