@@ -145,6 +145,25 @@ impl Buffer {
         self.line_start_char(i) + self.line_len(i)
     }
 
+    /// Longest logical line in characters, excluding newline characters.
+    /// Computed in one rope pass; used for the horizontal scroll range.
+    pub fn max_line_len(&self) -> usize {
+        let mut max = 0usize;
+        for line in self.rope.lines() {
+            let len = line.len_chars();
+            let tail = line.slice(len.saturating_sub(2)..len).to_string();
+            let trim = if tail.ends_with("\r\n") {
+                2
+            } else if tail.ends_with('\n') {
+                1
+            } else {
+                0
+            };
+            max = max.max(len.saturating_sub(trim));
+        }
+        max
+    }
+
     /// (line, col-in-chars) for a char offset. Clamp out-of-range offsets.
     /// A caret sitting on a trailing newline reports the last content line.
     pub fn line_col(&self, char_idx: usize) -> (usize, usize) {
@@ -355,6 +374,14 @@ mod tests {
         assert_eq!(buf("").line(1), "");
         assert_eq!(buf("only line").line(1), "");
         assert_eq!(buf("only line\n").line(1), "");
+    }
+
+    #[test]
+    fn max_line_len_ignores_crlf_and_counts_unicode() {
+        let b = buf("alpha\r\nβββ\nlongest line\n");
+        assert_eq!(b.max_line_len(), "longest line".chars().count());
+        assert_eq!(buf("").max_line_len(), 0);
+        assert_eq!(buf("αβ\nx").max_line_len(), 2);
     }
 
     #[test]

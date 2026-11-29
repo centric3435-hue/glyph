@@ -1923,6 +1923,56 @@ fn check_current_file_shows_syntax_problems_on_demand() {
 }
 
 #[test]
+fn long_lines_scroll_horizontally_and_refit_on_resize() {
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "long_line_scroll");
+    let dir = tempfile::Builder::new()
+        .prefix("glyphlongline")
+        .tempdir()
+        .unwrap();
+    let path = dir.path().join("long.py");
+    let long = "x".repeat(320);
+    std::fs::write(&path, format!("{long}\nshort\n")).unwrap();
+    h.state_mut().open_file_for_test(path);
+    settle(&mut h, 250);
+    frames(&mut h, 3);
+
+    assert!(
+        h.state().editor_max_line_chars() >= 320,
+        "the long line was measured: {}",
+        h.state().editor_max_line_chars()
+    );
+    assert_eq!(h.state().editor_scroll_x(), 0.0);
+
+    let editor_pos = h.state().click_pos(0, 0).unwrap();
+    h.hover_at(editor_pos);
+    h.step();
+    h.event(eframe::egui::Event::MouseWheel {
+        unit: eframe::egui::MouseWheelUnit::Point,
+        delta: eframe::egui::vec2(0.0, -90.0),
+        phase: eframe::egui::TouchPhase::Move,
+        source: eframe::egui::MouseWheelSource::Unknown,
+        modifiers: eframe::egui::Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+    });
+    frames(&mut h, 2);
+    let scrolled = h.state().editor_scroll_x();
+    assert!(scrolled > 0.0, "Shift+wheel scrolls horizontally");
+    save_png(&mut h, "long_line_scrollbar");
+
+    // The caret is still at column zero; shrinking the window must bring the
+    // view back to it instead of leaving it cut off to the right.
+    h.set_size(eframe::egui::vec2(520.0, 420.0));
+    frames(&mut h, 4);
+    assert!(
+        h.state().editor_scroll_x() < scrolled,
+        "resize refits the horizontal scroll to the caret"
+    );
+}
+
+#[test]
 fn bom_and_emoji_lines_render_without_panicking() {
     let sample = sample_py();
     let mut h = harness_with(&sample, "unicode_bom");

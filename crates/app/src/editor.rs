@@ -71,6 +71,10 @@ pub struct EditorState {
     scroll_target_y: f32,
     scroll_x: f32,
     dragging: bool,
+    /// Longest line seen so far, for the horizontal scroll range. Grows as
+    /// visible/edited lines reveal more width; no full-file scan on startup.
+    max_line_chars: usize,
+    last_viewport: Vec2,
     /// Line index -> laid out galley; cleared on any edit or new spans.
     galleys: HashMap<usize, Arc<egui::Galley>>,
     /// Set when the caret moved; consumed to scroll it into view.
@@ -92,6 +96,8 @@ impl Default for EditorState {
             scroll_target_y: 0.0,
             scroll_x: 0.0,
             dragging: false,
+            max_line_chars: 0,
+            last_viewport: Vec2::ZERO,
             galleys: HashMap::new(),
             reveal_cursor: false,
             event_ring: VecDeque::with_capacity(40),
@@ -104,6 +110,16 @@ impl Default for EditorState {
 impl EditorState {
     pub(crate) fn cursor_head(&self) -> usize {
         self.cursor.head
+    }
+
+    #[cfg(test)]
+    pub(crate) fn max_line_chars_for_test(&self) -> usize {
+        self.max_line_chars
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scroll_x_for_test(&self) -> f32 {
+        self.scroll_x
     }
 
     /// Jump the caret to a char offset (goto-line, search results).
@@ -182,13 +198,31 @@ pub fn show(
     interactive: bool,
     find_markers: &[FindMarker],
 ) -> Interaction {
-    let viewport = ui.available_size();
-    let (rect, response) = ui.allocate_exact_size(viewport, Sense::click_and_drag());
+    let full_viewport = ui.available_size();
     let font_id = theme.font_id();
     let m = metrics(ui, &font_id);
     let total_lines = buffer.line_count().max(1); // empty buffer renders as one line
     let gutter_w = gutter_width(&m, total_lines);
+    let text_width = (full_viewport.x - LEFT_PAD - gutter_w - RIGHT_PAD).max(1.0);
+
+    let mut max_scroll_x = max_scroll_x_for(state, &m, text_width);
+    let show_scrollbar = max_scroll_x > 0.5 && full_viewport.y > 18.0;
+    let viewport = if show_scrollbar {
+        full_viewport - Vec2::new(0.0, 4.0)
+    } else {
+        full_viewport
+    };
+    let (rect, response) = ui.allocate_exact_size(viewport, Sense::click_and_drag());
     let t_left = text_left(rect, gutter_w);
+
+    if state.last_viewport != viewport {
+        if state.last_viewport != Vec2::ZERO {
+            // A resize can push the caret (and the line you were reading)
+            // outside the new viewport. Re-fit both axes.
+            state.reveal_cursor = true;
+        }
+        state.last_viewport = viewport;
+    }
 
     #[cfg(test)]
     {
@@ -274,13 +308,24 @@ pub fn show(
                     state, buffer, key, modifiers, &m, viewport.y, &mut edits, spans,
                 );
             }
-            Event::MouseWheel { delta, .. } => {
+            Event::MouseWheel {
+                delta, modifiers, ..
+            } => {
+                if !response.hovered() {
+                    continue;
+                }
                 let content_h = total_lines as f32 * m.row_height;
                 let max_scroll_y = (content_h - viewport.y).max(0.0);
-                state.scroll_target_y =
-                    (state.scroll_target_y - delta.y * m.row_height).clamp(0.0, max_scroll_y);
-                if delta.x != 0.0 {
-                    state.scroll_x = (state.scroll_x - delta.x * m.row_height).max(0.0);
+                if modifiers.shift {
+                    state.scroll_x =
+                        (state.scroll_x - delta.y * m.row_height).clamp(0.0, max_scroll_x);
+                } else {
+                    state.scroll_target_y =
+                        (state.scroll_target_y - delta.y * m.row_height).clamp(0.0, max_scroll_y);
+                    if delta.x != 0.0 {
+                        state.scroll_x =
+                            (state.scroll_x - delta.x * m.row_height).clamp(0.0, max_scroll_x);
+                    }
                 }
             }
             _ => {}
@@ -300,6 +345,13 @@ pub fn show(
             state.scroll_y = state.scroll_target_y;
         }
     }
+
+    // Edits may have changed the longest line; keep the horizontal range
+    // honest without scanning the whole file every frame.
+    let (caret_line, _) = buffer.line_col(state.cursor.head);
+    state.max_line_chars = state.max_line_chars.max(buffer.line_len(caret_line));
+    max_scroll_x = max_scroll_x_for(state, &m, text_width);
+    state.scroll_x = state.scroll_x.clamp(0.0, max_scroll_x);
 
     // ---- mouse -------------------------------------------------------------
     if interactive && response.clicked() {
@@ -347,7 +399,7 @@ pub fn show(
         ));
     }
 
-    reveal_cursor(state, buffer, &m, viewport);
+    reveal_cursor(state, buffer, &m, viewport, text_width, max_scroll_x);
 
     // Input above may have removed or added lines. Don't paint using the
     // pre-edit count: deleting a large selection could otherwise request
@@ -402,6 +454,58 @@ pub fn show(
         theme,
     );
 
+    if show_scrollbar {
+        let (bar_rect, bar_response) =
+            ui.allocate_exact_size(Vec2::new(viewport.x, 4.0), Sense::click_and_drag());
+        let bar_painter = ui.painter_at(bar_rect);
+        let track = egui::Rect::from_min_max(
+            egui::pos2(t_left, bar_rect.top() + 1.0),
+            egui::pos2(rect.right() - RIGHT_PAD, bar_rect.bottom() - 1.0),
+        );
+        if bar_response.hovered() || bar_response.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        if max_scroll_x > 0.0 {
+            if bar_response.dragged() {
+                let delta = bar_response.drag_delta().x / track.width().max(1.0) * max_scroll_x;
+                state.scroll_x = (state.scroll_x + delta).clamp(0.0, max_scroll_x);
+            } else if bar_response.clicked() {
+                if let Some(pos) = bar_response.interact_pointer_pos() {
+                    let ratio = ((pos.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0);
+                    state.scroll_x = ratio * max_scroll_x;
+                }
+            }
+
+            bar_painter.rect_filled(
+                track,
+                0.0,
+                Color32::from_rgba_unmultiplied(
+                    theme.hairline.r(),
+                    theme.hairline.g(),
+                    theme.hairline.b(),
+                    150,
+                ),
+            );
+            let visible = (text_width / (text_width + max_scroll_x)).clamp(0.03, 1.0);
+            let thumb_w = (track.width() * visible).max(28.0).min(track.width());
+            let progress = (state.scroll_x / max_scroll_x).clamp(0.0, 1.0);
+            let thumb_x = track.left() + (track.width() - thumb_w) * progress;
+            let thumb = egui::Rect::from_min_max(
+                egui::pos2(thumb_x, bar_rect.top()),
+                egui::pos2(thumb_x + thumb_w, bar_rect.bottom()),
+            );
+            bar_painter.rect_filled(
+                thumb,
+                1.0,
+                if bar_response.hovered() || bar_response.dragged() {
+                    theme.accent
+                } else {
+                    theme.muted
+                },
+            );
+        }
+    }
+
     let _ = !edits.is_empty();
     Interaction {
         edits,
@@ -438,7 +542,18 @@ pub fn clear_galleys(state: &mut EditorState) {
     state.galleys.clear();
 }
 
-fn reveal_cursor(state: &mut EditorState, buffer: &Buffer, m: &Metrics, viewport: Vec2) {
+fn max_scroll_x_for(state: &EditorState, m: &Metrics, text_width: f32) -> f32 {
+    (state.max_line_chars as f32 * m.char_width - text_width).max(0.0)
+}
+
+fn reveal_cursor(
+    state: &mut EditorState,
+    buffer: &Buffer,
+    m: &Metrics,
+    viewport: Vec2,
+    text_width: f32,
+    max_scroll_x: f32,
+) {
     if !state.reveal_cursor {
         return;
     }
@@ -458,9 +573,10 @@ fn reveal_cursor(state: &mut EditorState, buffer: &Buffer, m: &Metrics, viewport
     let x = col as f32 * m.char_width;
     if x < state.scroll_x {
         state.scroll_x = x;
-    } else if x > state.scroll_x + viewport.x - RIGHT_PAD {
-        state.scroll_x = (x - viewport.x + RIGHT_PAD).max(0.0);
+    } else if x > state.scroll_x + text_width {
+        state.scroll_x = x - text_width;
     }
+    state.scroll_x = state.scroll_x.clamp(0.0, max_scroll_x);
 }
 
 // ---- editing helpers -----------------------------------------------------------
@@ -676,6 +792,12 @@ fn insert_text(
     state.goal_col = None;
     state.galleys.clear();
     state.reveal_cursor = true;
+    // Keep the horizontal range honest without scanning the whole file.
+    let start_line = buffer.line_col(a).0;
+    let end_line = buffer.line_col(a + inserted).0;
+    for line in start_line..=end_line {
+        state.max_line_chars = state.max_line_chars.max(buffer.line_len(line));
+    }
 }
 
 /// Line range touched by the cursor/selection. A selection ending at column
@@ -1393,6 +1515,7 @@ fn paint_text(
     let last = row_at(rect, m, state.scroll_y, rect.bottom()).min(total_lines - 1);
 
     for row in first..=last {
+        state.max_line_chars = state.max_line_chars.max(buffer.line_len(row));
         let galley = line_galley(ctx, state, buffer, m, theme, row, spans);
         let pos = Pos2::new(
             t_left - state.scroll_x,

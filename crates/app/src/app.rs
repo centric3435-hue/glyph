@@ -4226,6 +4226,14 @@ impl Glyph {
         self.buffer.line_col(self.editor.cursor_head())
     }
 
+    pub(crate) fn editor_max_line_chars(&self) -> usize {
+        self.editor.max_line_chars_for_test()
+    }
+
+    pub(crate) fn editor_scroll_x(&self) -> f32 {
+        self.editor.scroll_x_for_test()
+    }
+
     #[cfg(test)]
     #[cfg(test)]
     pub(crate) fn selection(&self) -> (usize, usize) {
