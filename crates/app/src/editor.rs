@@ -15,6 +15,20 @@ const GUTTER_GAP: f32 = 16.0;
 const RIGHT_PAD: f32 = 48.0;
 const TOP_PAD: f32 = 10.0;
 
+/// Wrap layout is deliberately bounded: prose stays instant, and a giant
+/// generated file falls back to horizontal scrolling rather than freezing.
+const WRAP_MAX_LINES: usize = 5_000;
+const WRAP_MAX_CHARS: usize = 1_000_000;
+
+/// One visual row. A logical line can own one or more of these.
+#[derive(Clone, Copy, Debug)]
+struct VisualRow {
+    line: usize,
+    /// Char columns within the logical line, [start, end).
+    start: usize,
+    end: usize,
+}
+
 /// What changed this frame. The app uses this to debounce background parsing.
 #[derive(Clone, Copy, Debug)]
 pub struct EditRecord {
@@ -75,6 +89,14 @@ pub struct EditorState {
     /// visible/edited lines reveal more width; no full-file scan on startup.
     max_line_chars: usize,
     last_viewport: Vec2,
+    /// Soft-wrap preference for this buffer (default on for prose).
+    pub(crate) word_wrap: bool,
+    wrap_active: bool,
+    wrap_cols: usize,
+    wrap_revision: u64,
+    visual_rows: Vec<VisualRow>,
+    /// Prefix map: logical line -> first visual row, length line_count + 1.
+    line_first_row: Vec<usize>,
     /// Line index -> laid out galley; cleared on any edit or new spans.
     galleys: HashMap<usize, Arc<egui::Galley>>,
     /// Set when the caret moved; consumed to scroll it into view.
@@ -98,6 +120,12 @@ impl Default for EditorState {
             dragging: false,
             max_line_chars: 0,
             last_viewport: Vec2::ZERO,
+            word_wrap: false,
+            wrap_active: false,
+            wrap_cols: 0,
+            wrap_revision: u64::MAX,
+            visual_rows: Vec::new(),
+            line_first_row: Vec::new(),
             galleys: HashMap::new(),
             reveal_cursor: false,
             event_ring: VecDeque::with_capacity(40),
@@ -120,6 +148,27 @@ impl EditorState {
     #[cfg(test)]
     pub(crate) fn scroll_x_for_test(&self) -> f32 {
         self.scroll_x
+    }
+
+    pub(crate) fn set_word_wrap(&mut self, on: bool) {
+        if self.word_wrap != on {
+            self.word_wrap = on;
+            self.wrap_active = false;
+            self.wrap_revision = u64::MAX;
+            self.visual_rows.clear();
+            self.line_first_row.clear();
+            self.galleys.clear();
+            self.reveal_cursor = true;
+        }
+    }
+
+    pub(crate) fn word_wrap_enabled(&self) -> bool {
+        self.word_wrap
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wrap_rows_for_test(&self) -> usize {
+        self.visual_rows.len()
     }
 
     /// Jump the caret to a char offset (goto-line, search results).
@@ -204,9 +253,16 @@ pub fn show(
     let total_lines = buffer.line_count().max(1); // empty buffer renders as one line
     let gutter_w = gutter_width(&m, total_lines);
     let text_width = (full_viewport.x - LEFT_PAD - gutter_w - RIGHT_PAD).max(1.0);
+    ensure_wrap_layout(state, buffer, &m, text_width);
+    let total_visual = visual_count(state, buffer);
+    let mut content_rows = total_visual;
 
-    let mut max_scroll_x = max_scroll_x_for(state, &m, text_width);
-    let show_scrollbar = max_scroll_x > 0.5 && full_viewport.y > 18.0;
+    let mut max_scroll_x = if state.wrap_active {
+        0.0
+    } else {
+        max_scroll_x_for(state, &m, text_width)
+    };
+    let show_scrollbar = !state.wrap_active && max_scroll_x > 0.5 && full_viewport.y > 18.0;
     let viewport = if show_scrollbar {
         full_viewport - Vec2::new(0.0, 4.0)
     } else {
@@ -314,7 +370,7 @@ pub fn show(
                 if !response.hovered() {
                     continue;
                 }
-                let content_h = total_lines as f32 * m.row_height;
+                let content_h = content_rows as f32 * m.row_height;
                 let max_scroll_y = (content_h - viewport.y).max(0.0);
                 if modifiers.shift {
                     state.scroll_x =
@@ -332,9 +388,13 @@ pub fn show(
         }
     }
 
+    // Edits may have changed wrapping; rebuild before clamping scroll.
+    ensure_wrap_layout(state, buffer, &m, text_width);
+    content_rows = visual_count(state, buffer);
+
     // Smooth vertical scrolling: ease the actual offset toward the target.
     {
-        let content_h = total_lines as f32 * m.row_height;
+        let content_h = content_rows as f32 * m.row_height;
         let max_scroll_y = (content_h - viewport.y).max(0.0);
         state.scroll_target_y = state.scroll_target_y.clamp(0.0, max_scroll_y);
         let diff = state.scroll_target_y - state.scroll_y;
@@ -356,18 +416,28 @@ pub fn show(
     // ---- mouse -------------------------------------------------------------
     if interactive && response.clicked() {
         let pos = response.interact_pointer_pos().unwrap_or(rect.min);
-        let row = row_at(rect, &m, state.scroll_y, pos.y);
-        let col = col_at(&m, t_left, state.scroll_x, pos.x);
-        state.cursor = Cursor::collapsed(buffer.char_of(row, col));
+        let visual_row = row_at(rect, &m, state.scroll_y, pos.y).min(content_rows - 1);
+        let column = col_at(&m, t_left, state.scroll_x, pos.x);
+        let target = if state.wrap_active {
+            char_for_visual(state, buffer, visual_row, column)
+        } else {
+            buffer.char_of(visual_row, column)
+        };
+        state.cursor = Cursor::collapsed(target);
         state.goal_col = None;
         state.dragging = true;
         state.reveal_cursor = true;
     }
     if interactive && response.dragged() && state.dragging {
         if let Some(pos) = response.interact_pointer_pos() {
-            let row = row_at(rect, &m, state.scroll_y, pos.y);
-            let col = col_at(&m, t_left, state.scroll_x, pos.x);
-            state.cursor.head = buffer.char_of(row, col);
+            let visual_row = row_at(rect, &m, state.scroll_y, pos.y).min(content_rows - 1);
+            let column = col_at(&m, t_left, state.scroll_x, pos.x);
+            let target = if state.wrap_active {
+                char_for_visual(state, buffer, visual_row, column)
+            } else {
+                buffer.char_of(visual_row, column)
+            };
+            state.cursor.head = target;
             state.reveal_cursor = true;
         }
     }
@@ -546,6 +616,104 @@ fn max_scroll_x_for(state: &EditorState, m: &Metrics, text_width: f32) -> f32 {
     (state.max_line_chars as f32 * m.char_width - text_width).max(0.0)
 }
 
+fn visual_count(state: &EditorState, buffer: &Buffer) -> usize {
+    if state.wrap_active {
+        state.visual_rows.len().max(1)
+    } else {
+        buffer.line_count().max(1)
+    }
+}
+
+fn ensure_wrap_layout(state: &mut EditorState, buffer: &Buffer, m: &Metrics, text_width: f32) {
+    if !state.word_wrap {
+        state.wrap_active = false;
+        state.visual_rows.clear();
+        state.line_first_row.clear();
+        return;
+    }
+    let total_chars = buffer.len_chars();
+    if total_chars > WRAP_MAX_CHARS || buffer.line_count().max(1) > WRAP_MAX_LINES {
+        state.wrap_active = false;
+        state.visual_rows.clear();
+        state.line_first_row.clear();
+        return;
+    }
+    let cols = ((text_width / m.char_width).floor() as usize).max(8);
+    if state.wrap_active && state.wrap_cols == cols && state.wrap_revision == buffer.revision() {
+        return;
+    }
+
+    let lines = buffer.line_count().max(1);
+    let mut rows: Vec<VisualRow> = Vec::with_capacity(lines);
+    let mut first = Vec::with_capacity(lines + 1);
+    for line in 0..lines {
+        first.push(rows.len());
+        let text = buffer.line(line);
+        let chars: Vec<char> = text.chars().collect();
+        if chars.is_empty() {
+            rows.push(VisualRow {
+                line,
+                start: 0,
+                end: 0,
+            });
+            continue;
+        }
+        let mut start = 0usize;
+        while start < chars.len() {
+            let target = (start + cols).min(chars.len());
+            if target >= chars.len() {
+                rows.push(VisualRow {
+                    line,
+                    start,
+                    end: chars.len(),
+                });
+                break;
+            }
+            let end = chars[start..target]
+                .iter()
+                .rposition(|ch| ch.is_whitespace())
+                .map(|offset| start + offset + 1)
+                .filter(|end| *end > start)
+                .unwrap_or(target);
+            rows.push(VisualRow { line, start, end });
+            start = end;
+        }
+    }
+    first.push(rows.len());
+    state.visual_rows = rows;
+    state.line_first_row = first;
+    state.wrap_cols = cols;
+    state.wrap_revision = buffer.revision();
+    state.wrap_active = true;
+}
+
+/// (visual row, column within that visual row) for a char offset.
+fn visual_for_char(state: &EditorState, buffer: &Buffer, char_idx: usize) -> (usize, usize) {
+    if !state.wrap_active {
+        let (line, col) = buffer.line_col(char_idx);
+        return (line, col);
+    }
+    let (line, col) = buffer.line_col(char_idx);
+    let line = line.min(state.line_first_row.len().saturating_sub(2));
+    let first = state.line_first_row[line];
+    let last = state.line_first_row[line + 1].saturating_sub(1);
+    for index in first..=last {
+        let row = state.visual_rows[index];
+        if col <= row.end || index == last {
+            return (index, col.saturating_sub(row.start));
+        }
+    }
+    (first, 0)
+}
+
+fn char_for_visual(state: &EditorState, buffer: &Buffer, visual: usize, column: usize) -> usize {
+    let Some(row) = state.visual_rows.get(visual).copied() else {
+        return buffer.len_chars();
+    };
+    let col = (row.start + column).min(row.end);
+    buffer.char_of(row.line, col)
+}
+
 fn reveal_cursor(
     state: &mut EditorState,
     buffer: &Buffer,
@@ -558,6 +726,22 @@ fn reveal_cursor(
         return;
     }
     state.reveal_cursor = false;
+    if state.wrap_active {
+        let (visual_row, _) = visual_for_char(state, buffer, state.cursor.head);
+        let y_top = visual_row as f32 * m.row_height;
+        let y_bottom = y_top + m.row_height;
+        let total = visual_count(state, buffer);
+        let max_scroll_y = (total as f32 * m.row_height - viewport.y).max(0.0);
+        if y_top < state.scroll_y {
+            state.scroll_y = y_top;
+        } else if y_bottom > state.scroll_y + viewport.y {
+            state.scroll_y = (y_bottom - viewport.y).min(max_scroll_y);
+        }
+        state.scroll_y = state.scroll_y.clamp(0.0, max_scroll_y);
+        state.scroll_target_y = state.scroll_y;
+        state.scroll_x = 0.0;
+        return;
+    }
     let (line, col) = buffer.line_col(state.cursor.head);
     let y_top = line as f32 * m.row_height;
     let y_bottom = y_top + m.row_height;
@@ -1511,17 +1695,43 @@ fn paint_text(
     spans: Option<&[Span]>,
 ) {
     let t_left = text_left(rect, gutter_w);
-    let first = row_at(rect, m, state.scroll_y, rect.top()).min(total_lines - 1);
-    let last = row_at(rect, m, state.scroll_y, rect.bottom()).min(total_lines - 1);
+    let total_rows = if state.wrap_active {
+        state.visual_rows.len().max(1)
+    } else {
+        total_lines
+    };
+    let first = row_at(rect, m, state.scroll_y, rect.top()).min(total_rows - 1);
+    let last = row_at(rect, m, state.scroll_y, rect.bottom()).min(total_rows - 1);
 
-    for row in first..=last {
-        state.max_line_chars = state.max_line_chars.max(buffer.line_len(row));
-        let galley = line_galley(ctx, state, buffer, m, theme, row, spans);
-        let pos = Pos2::new(
-            t_left - state.scroll_x,
-            rect.top() + TOP_PAD + row as f32 * m.row_height - state.scroll_y,
-        );
-        painter.galley(pos, galley, theme.fg);
+    if state.wrap_active {
+        for visual in first..=last {
+            let row = state.visual_rows[visual];
+            let y = rect.top() + TOP_PAD + visual as f32 * m.row_height - state.scroll_y;
+            let galley = line_galley(ctx, state, buffer, m, theme, row.line, spans);
+            let segment_cols = row.end.saturating_sub(row.start);
+            let clip = Rect::from_min_max(
+                Pos2::new(t_left, y),
+                Pos2::new(
+                    (t_left + segment_cols as f32 * m.char_width).min(rect.right()),
+                    y + m.row_height,
+                ),
+            );
+            painter.with_clip_rect(clip).galley(
+                Pos2::new(t_left - row.start as f32 * m.char_width, y),
+                galley,
+                theme.fg,
+            );
+        }
+    } else {
+        for row in first..=last {
+            state.max_line_chars = state.max_line_chars.max(buffer.line_len(row));
+            let galley = line_galley(ctx, state, buffer, m, theme, row, spans);
+            let pos = Pos2::new(
+                t_left - state.scroll_x,
+                rect.top() + TOP_PAD + row as f32 * m.row_height - state.scroll_y,
+            );
+            painter.galley(pos, galley, theme.fg);
+        }
     }
 
     // Gutter: pinned during horizontal scroll — the code slides underneath
@@ -1535,14 +1745,23 @@ fn paint_text(
         0.0,
         theme.bg,
     );
-    for row in first..=last {
+    for visual in first..=last {
+        let (line, first_of_line) = if state.wrap_active {
+            let row = state.visual_rows[visual];
+            (row.line, row.start == 0)
+        } else {
+            (visual, true)
+        };
+        if !first_of_line {
+            continue;
+        }
         painter.text(
             Pos2::new(
                 gutter_right,
-                rect.top() + TOP_PAD + row as f32 * m.row_height - state.scroll_y,
+                rect.top() + TOP_PAD + visual as f32 * m.row_height - state.scroll_y,
             ),
             Align2::RIGHT_TOP,
-            &(row + 1).to_string(),
+            &(line + 1).to_string(),
             m.font_id.clone(),
             theme.muted,
         );
@@ -1568,6 +1787,30 @@ fn paint_selection(
     let t_left = text_left(rect, gutter_w);
     let sel =
         Color32::from_rgba_unmultiplied(theme.accent.r(), theme.accent.g(), theme.accent.b(), 36);
+
+    if state.wrap_active {
+        for (visual, row) in state.visual_rows.iter().enumerate() {
+            let row_start = buffer.char_of(row.line, row.start);
+            let row_end = buffer.char_of(row.line, row.end);
+            let a = a.max(row_start);
+            let b = b.min(row_end);
+            if b <= a {
+                continue;
+            }
+            let x0 = t_left + (a - row_start) as f32 * m.char_width;
+            let x1 = t_left + (b - row_start) as f32 * m.char_width;
+            let y = rect.top() + TOP_PAD + visual as f32 * m.row_height - state.scroll_y;
+            if y < rect.top() - m.row_height || y > rect.bottom() {
+                continue;
+            }
+            painter.rect_filled(
+                Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x1, y + m.row_height)),
+                0.0,
+                sel,
+            );
+        }
+        return;
+    }
 
     for line in start_line..=end_line.min(total_lines - 1) {
         let col_a = if line == start_line { start_col } else { 0 };
@@ -1608,6 +1851,32 @@ fn paint_find_markers(
     }
     let t_left = text_left(rect, gutter_w);
     for marker in markers {
+        let fill = Color32::from_rgba_unmultiplied(
+            theme.accent.r(),
+            theme.accent.g(),
+            theme.accent.b(),
+            if marker.current { 92 } else { 30 },
+        );
+        if state.wrap_active {
+            let (visual, col) = visual_for_char(state, buffer, marker.start);
+            let row = state.visual_rows[visual];
+            let available = row.end.saturating_sub(row.start);
+            let x0 = t_left + col as f32 * m.char_width;
+            let x1 = t_left + (col + marker.len).min(available) as f32 * m.char_width;
+            if x1 <= x0 {
+                continue;
+            }
+            let y = rect.top() + TOP_PAD + visual as f32 * m.row_height - state.scroll_y;
+            if y < rect.top() - m.row_height || y > rect.bottom() {
+                continue;
+            }
+            painter.rect_filled(
+                Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x1, y + m.row_height)),
+                0.0,
+                fill,
+            );
+            continue;
+        }
         let (line, col) = buffer.line_col(marker.start);
         if line > total_lines.saturating_sub(1) {
             continue;
@@ -1619,13 +1888,6 @@ fn paint_find_markers(
         if y < rect.top() - m.row_height || y > rect.bottom() {
             continue;
         }
-        let alpha = if marker.current { 92 } else { 30 };
-        let fill = Color32::from_rgba_unmultiplied(
-            theme.accent.r(),
-            theme.accent.g(),
-            theme.accent.b(),
-            alpha,
-        );
         painter.rect_filled(
             Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x1, y + m.row_height)),
             0.0,
@@ -1652,11 +1914,31 @@ fn paint_current_line(
     if line > total_lines.saturating_sub(1) {
         return;
     }
+    let tint = Color32::from_rgba_unmultiplied(theme.fg.r(), theme.fg.g(), theme.fg.b(), 8);
+    if state.wrap_active {
+        let line = line.min(state.line_first_row.len().saturating_sub(2));
+        let first = state.line_first_row[line];
+        let last = state.line_first_row[line + 1];
+        for visual in first..last {
+            let y = rect.top() + TOP_PAD + visual as f32 * m.row_height - state.scroll_y;
+            if y < rect.top() - m.row_height || y > rect.bottom() {
+                continue;
+            }
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(rect.left(), y),
+                    Pos2::new(rect.right(), y + m.row_height),
+                ),
+                0.0,
+                tint,
+            );
+        }
+        return;
+    }
     let y = rect.top() + TOP_PAD + line as f32 * m.row_height - state.scroll_y;
     if y < rect.top() - m.row_height || y > rect.bottom() {
         return;
     }
-    let tint = Color32::from_rgba_unmultiplied(theme.fg.r(), theme.fg.g(), theme.fg.b(), 8);
     painter.rect_filled(
         Rect::from_min_max(
             Pos2::new(rect.left(), y),
@@ -1678,6 +1960,20 @@ fn paint_cursor(
     theme: &Theme,
 ) {
     // Static caret: always visible, never blinks.
+    if state.wrap_active {
+        let (visual, col) = visual_for_char(state, buffer, state.cursor.head);
+        let x = text_left(rect, gutter_w) + col as f32 * m.char_width;
+        let y = rect.top() + TOP_PAD + visual as f32 * m.row_height - state.scroll_y;
+        if y < rect.top() - m.row_height || y > rect.bottom() {
+            return;
+        }
+        painter.rect_filled(
+            Rect::from_min_size(Pos2::new(x, y), Vec2::new(2.0, m.row_height)),
+            0.0,
+            theme.accent,
+        );
+        return;
+    }
     let (line, col) = buffer.line_col(state.cursor.head);
     if line > total_lines - 1 {
         return;

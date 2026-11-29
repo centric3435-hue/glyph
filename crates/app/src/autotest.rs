@@ -1923,6 +1923,44 @@ fn check_current_file_shows_syntax_problems_on_demand() {
 }
 
 #[test]
+fn markdown_wraps_by_default_and_can_toggle_off() {
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "word_wrap");
+    let dir = tempfile::Builder::new()
+        .prefix("glyphwrap")
+        .tempdir()
+        .unwrap();
+    let path = dir.path().join("notes.md");
+    let paragraph = "word ".repeat(120);
+    std::fs::write(&path, format!("# Notes\n\n{paragraph}\n\nEnd.\n")).unwrap();
+    h.state_mut().open_file_for_test(path);
+    settle(&mut h, 250);
+    frames(&mut h, 3);
+
+    assert!(h.state().editor_word_wrap(), "Markdown wraps by default");
+    assert!(
+        h.state().editor_wrap_rows() > 3,
+        "the paragraph occupies several visual rows: {}",
+        h.state().editor_wrap_rows()
+    );
+    assert_eq!(h.state().editor_scroll_x(), 0.0, "no horizontal scroll");
+    save_png(&mut h, "word_wrap");
+
+    let rows_before = h.state().editor_wrap_rows();
+    h.set_size(eframe::egui::vec2(520.0, 600.0));
+    frames(&mut h, 4);
+    assert!(
+        h.state().editor_wrap_rows() > rows_before,
+        "narrower window reflows the paragraph into more rows"
+    );
+
+    alt_key(&h, eframe::egui::Key::Z, false);
+    frames(&mut h, 3);
+    assert!(!h.state().editor_word_wrap(), "Alt+Z toggles wrapping off");
+    assert_eq!(h.state().editor_wrap_rows(), 0, "wrap layout cleared");
+}
+
+#[test]
 fn long_lines_scroll_horizontally_and_refit_on_resize() {
     let sample = sample_py();
     let mut h = harness_with(&sample, "long_line_scroll");

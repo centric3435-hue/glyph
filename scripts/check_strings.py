@@ -29,6 +29,7 @@ NEEDLES = {
     "terminal here": "Open terminal here",
     "file op name hint": "Type a name first",
     "folder create enter": "create & enter",
+    "word wrap command": "Toggle word wrap",
 }
 
 CANDIDATES = [

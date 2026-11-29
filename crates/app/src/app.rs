@@ -100,6 +100,9 @@ struct Settings {
     /// Terminal drawer height in pixels, persisted across launches.
     #[serde(default = "default_terminal_height")]
     terminal_height: f32,
+    /// None = wrap prose automatically; Some = user's global choice.
+    #[serde(default)]
+    word_wrap: Option<bool>,
 }
 
 fn default_terminal_height() -> f32 {
@@ -116,6 +119,7 @@ impl Default for Settings {
             check_commands: HashMap::new(),
             terminal_shell: None,
             terminal_height: default_terminal_height(),
+            word_wrap: None,
         }
     }
 }
@@ -419,6 +423,11 @@ fn command_list() -> &'static [CommandDef] {
                 label: "Check current file",
                 shortcut: "Ctrl+Shift+E",
                 run: |glyph, _ctx| glyph.check_current_file(),
+            },
+            CommandDef {
+                label: "Toggle word wrap",
+                shortcut: "Alt+Z",
+                run: |glyph, _ctx| glyph.toggle_word_wrap(),
             },
             CommandDef {
                 label: "Toggle terminal",
@@ -986,6 +995,17 @@ fn clean_path_display(path: &Path) -> String {
         .unwrap_or(text)
 }
 
+fn default_word_wrap(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str(),
+        "md" | "markdown" | "txt" | "rst"
+    )
+}
+
 pub struct Glyph {
     theme: Theme,
     buffer: Buffer,
@@ -1044,6 +1064,7 @@ pub struct Glyph {
     terminal_focus: bool,
     terminal_height: f32,
     terminal_shell: Option<Vec<String>>,
+    word_wrap_setting: Option<bool>,
     /// The item currently hovering over the window during a native drag.
     drop_hover: Option<PathBuf>,
     /// Pins the hover pill in UI tests (native drag events are not synthetic).
@@ -1134,6 +1155,7 @@ impl Glyph {
             terminal_focus: false,
             terminal_height: settings.terminal_height.clamp(120.0, 900.0),
             terminal_shell: settings.terminal_shell.clone(),
+            word_wrap_setting: settings.word_wrap,
             drop_hover: None,
             #[cfg(test)]
             drop_hover_for_test: None,
@@ -1141,6 +1163,12 @@ impl Glyph {
             error,
         };
         app.request_highlight(true);
+        if let Some(path) = &initial_path {
+            let wrap = app
+                .word_wrap_setting
+                .unwrap_or_else(|| default_word_wrap(path));
+            app.editor.set_word_wrap(wrap);
+        }
         if let Some(path) = initial_path {
             app.record_open(&path);
         } else {
@@ -1163,6 +1191,13 @@ impl Glyph {
             app.editor.goto_char(caret.min(app.buffer.len_chars()));
         }
         app
+    }
+
+    fn toggle_word_wrap(&mut self) {
+        let on = !self.editor.word_wrap_enabled();
+        self.editor.set_word_wrap(on);
+        self.word_wrap_setting = Some(on);
+        save_settings(self);
     }
 
     fn toggle_theme(&mut self, ctx: &egui::Context) {
@@ -1239,6 +1274,10 @@ impl Glyph {
                 self.save_seq += 1; // any in-flight save is now stale
                 self.dirty_at = None;
                 self.editor = EditorState::default();
+                let wrap = self
+                    .word_wrap_setting
+                    .unwrap_or_else(|| default_word_wrap(&path));
+                self.editor.set_word_wrap(wrap);
                 self.highlight.spans = None;
                 self.last_edit = None;
                 self.error = None;
@@ -4234,6 +4273,14 @@ impl Glyph {
         self.editor.scroll_x_for_test()
     }
 
+    pub(crate) fn editor_wrap_rows(&self) -> usize {
+        self.editor.wrap_rows_for_test()
+    }
+
+    pub(crate) fn editor_word_wrap(&self) -> bool {
+        self.editor.word_wrap_enabled()
+    }
+
     #[cfg(test)]
     #[cfg(test)]
     pub(crate) fn selection(&self) -> (usize, usize) {
@@ -4599,6 +4646,19 @@ impl eframe::App for Glyph {
             self.open_finder(FinderMode::Global);
         }
         // App-level shortcuts (the editor ignores them via the ctrl guard).
+        if !self.any_overlay_open()
+            && ui.input_mut(|i| {
+                i.consume_key(
+                    Modifiers {
+                        alt: true,
+                        ..Modifiers::NONE
+                    },
+                    Key::Z,
+                )
+            })
+        {
+            self.toggle_word_wrap();
+        }
         if ui.input_mut(|i| i.consume_key(shift_ctrl, Key::S)) {
             self.open_save_as();
         } else if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::S)) {
@@ -4935,6 +4995,7 @@ fn save_settings(app: &Glyph) {
         check_commands: app.check_commands.clone(),
         terminal_shell: app.terminal_shell.clone(),
         terminal_height: app.terminal_height,
+        word_wrap: app.word_wrap_setting,
     };
     if std::fs::create_dir_all(&root).is_err() {
         return;
