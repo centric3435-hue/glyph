@@ -62,7 +62,18 @@ fn main() -> eframe::Result<()> {
     if ipc::send_to_existing(path.as_deref()) {
         return Ok(());
     }
-    let ipc_rx = ipc::start_server();
+    // Two launches can pass the first send at the same time. Whoever binds the
+    // socket wins; the other retries forwarding instead of opening a second
+    // window.
+    let ipc_rx = match ipc::start_server() {
+        Some(receiver) => Some(receiver),
+        None => {
+            if ipc::send_to_existing(path.as_deref()) {
+                return Ok(());
+            }
+            None
+        }
+    };
 
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_inner_size([1100.0, 750.0])

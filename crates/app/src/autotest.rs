@@ -2032,6 +2032,50 @@ fn markdown_wraps_by_default_and_can_toggle_off() {
 }
 
 #[test]
+fn page_down_moves_by_visual_rows_in_wrapped_prose() {
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "wrapped_paging");
+    let dir = tempfile::Builder::new()
+        .prefix("glyphwrapage")
+        .tempdir()
+        .unwrap();
+    let path = dir.path().join("notes.md");
+    let paragraph = "word ".repeat(2000);
+    std::fs::write(&path, format!("# Notes\n\n{paragraph}\n\nEnd.\n")).unwrap();
+    h.state_mut().open_file_for_test(path);
+    h.set_size(eframe::egui::vec2(520.0, 300.0));
+    settle(&mut h, 250);
+    frames(&mut h, 4);
+
+    assert!(h.state().editor_word_wrap());
+    assert!(
+        h.state().editor_wrap_rows() > 20,
+        "paragraph needs enough wrapped rows: {}",
+        h.state().editor_wrap_rows()
+    );
+
+    // Visual row 2 is the first row of the paragraph (line 2).
+    click(&mut h, 2, 0);
+    frames(&mut h, 2);
+    assert_eq!(h.state().line_col(), (2, 0));
+
+    key(&h, eframe::egui::Key::PageDown, false, false);
+    frames(&mut h, 3);
+    let (line, col) = h.state().line_col();
+    assert_eq!(line, 2, "PageDown stayed inside the wrapped paragraph");
+    assert!(col > 0, "PageDown advanced within the visual rows");
+
+    key(&h, eframe::egui::Key::PageUp, false, false);
+    frames(&mut h, 3);
+    assert_eq!(
+        h.state().line_col(),
+        (2, 0),
+        "PageUp returned to the top row"
+    );
+    save_png(&mut h, "wrapped_paging");
+}
+
+#[test]
 fn long_lines_scroll_horizontally_and_refit_on_resize() {
     let sample = sample_py();
     let mut h = harness_with(&sample, "long_line_scroll");

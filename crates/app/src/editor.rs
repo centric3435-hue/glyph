@@ -722,7 +722,10 @@ fn visual_for_char(state: &EditorState, buffer: &Buffer, char_idx: usize) -> (us
     let last = state.line_first_row[line + 1].saturating_sub(1);
     for index in first..=last {
         let row = state.visual_rows[index];
-        if col <= row.end || index == last {
+        // A caret exactly on a wrap boundary belongs to the start of the next
+        // row, not the trailing edge of the previous one. This keeps paging
+        // and selection endpoints from visibly snapping backwards.
+        if col < row.end || index == last {
             return (index, col.saturating_sub(row.start));
         }
     }
@@ -1767,19 +1770,29 @@ fn handle_key(
             let line = buffer.line_col(state.cursor.head).0;
             jump(state, buffer.line_end_char(line), mods.shift);
         }
-        Key::PageUp => {
+        Key::PageUp | Key::PageDown => {
             let rows = (viewport_h / m.row_height).max(1.0) as usize;
-            let (line, col) = buffer.line_col(state.cursor.head);
-            let to = buffer.char_of(line.saturating_sub(rows), col);
-            jump(state, to, mods.shift);
-        }
-        Key::PageDown => {
-            let rows = (viewport_h / m.row_height).max(1.0) as usize;
-            let (line, col) = buffer.line_col(state.cursor.head);
-            let to = buffer.char_of(
-                (line + rows).min(buffer.line_count().saturating_sub(1)),
-                col,
-            );
+            let down = key == Key::PageDown;
+            let to = if state.wrap_active {
+                let (visual, col) = visual_for_char(state, buffer, state.cursor.head);
+                let total = state.visual_rows.len().max(1);
+                let target = if down {
+                    (visual + rows).min(total - 1)
+                } else {
+                    visual.saturating_sub(rows)
+                };
+                char_for_visual(state, buffer, target, col)
+            } else {
+                let (line, col) = buffer.line_col(state.cursor.head);
+                if down {
+                    buffer.char_of(
+                        (line + rows).min(buffer.line_count().saturating_sub(1)),
+                        col,
+                    )
+                } else {
+                    buffer.char_of(line.saturating_sub(rows), col)
+                }
+            };
             jump(state, to, mods.shift);
         }
         _ => {}
@@ -2134,6 +2147,43 @@ fn paint_selection_range(
     }
 }
 
+/// Split a wrapped find match into one segment per visual row. Columns are
+/// relative to each row, so a match that crosses a wrap boundary highlights
+/// its tail as well as its head.
+fn wrapped_marker_segments(
+    state: &EditorState,
+    buffer: &Buffer,
+    start: usize,
+    len: usize,
+) -> Vec<(usize, usize, usize)> {
+    if !state.wrap_active || len == 0 {
+        return Vec::new();
+    }
+    let (start_visual, start_col) = visual_for_char(state, buffer, start);
+    let (end_visual, end_col) = visual_for_char(state, buffer, start + len);
+    let mut segments = Vec::with_capacity(end_visual.saturating_sub(start_visual) + 1);
+    for visual in start_visual..=end_visual {
+        let Some(row) = state.visual_rows.get(visual).copied() else {
+            break;
+        };
+        let available = row.end.saturating_sub(row.start);
+        let x0 = if visual == start_visual {
+            start_col.min(available)
+        } else {
+            0
+        };
+        let x1 = if visual == end_visual {
+            end_col.min(available)
+        } else {
+            available
+        };
+        if x1 > x0 {
+            segments.push((visual, x0, x1));
+        }
+    }
+    segments
+}
+
 /// Draw search-match underlays while a find/replace overlay is open.
 #[allow(clippy::too_many_arguments)]
 fn paint_find_markers(
@@ -2159,23 +2209,21 @@ fn paint_find_markers(
             if marker.current { 92 } else { 30 },
         );
         if state.wrap_active {
-            let (visual, col) = visual_for_char(state, buffer, marker.start);
-            let row = state.visual_rows[visual];
-            let available = row.end.saturating_sub(row.start);
-            let x0 = t_left + col as f32 * m.char_width;
-            let x1 = t_left + (col + marker.len).min(available) as f32 * m.char_width;
-            if x1 <= x0 {
-                continue;
+            for (visual, col0, col1) in
+                wrapped_marker_segments(state, buffer, marker.start, marker.len)
+            {
+                let x0 = t_left + col0 as f32 * m.char_width;
+                let x1 = t_left + col1 as f32 * m.char_width;
+                let y = rect.top() + TOP_PAD + visual as f32 * m.row_height - state.scroll_y;
+                if y < rect.top() - m.row_height || y > rect.bottom() {
+                    continue;
+                }
+                painter.rect_filled(
+                    Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x1, y + m.row_height)),
+                    0.0,
+                    fill,
+                );
             }
-            let y = rect.top() + TOP_PAD + visual as f32 * m.row_height - state.scroll_y;
-            if y < rect.top() - m.row_height || y > rect.bottom() {
-                continue;
-            }
-            painter.rect_filled(
-                Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x1, y + m.row_height)),
-                0.0,
-                fill,
-            );
             continue;
         }
         let (line, col) = buffer.line_col(marker.start);
@@ -2318,4 +2366,47 @@ fn paint_caret_at(
         0.0,
         theme.accent,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wrapped_state() -> EditorState {
+        let mut state = EditorState::default();
+        state.wrap_active = true;
+        state.visual_rows = vec![
+            VisualRow {
+                line: 0,
+                start: 0,
+                end: 4,
+            },
+            VisualRow {
+                line: 0,
+                start: 4,
+                end: 8,
+            },
+            VisualRow {
+                line: 0,
+                start: 8,
+                end: 10,
+            },
+        ];
+        state.line_first_row = vec![0, 3];
+        state
+    }
+
+    #[test]
+    fn wrapped_find_marker_splits_across_rows() {
+        let buffer = Buffer::from_text("abcdefghij");
+        let state = wrapped_state();
+        assert_eq!(
+            wrapped_marker_segments(&state, &buffer, 2, 6),
+            vec![(0, 2, 4), (1, 0, 4)]
+        );
+        assert_eq!(
+            wrapped_marker_segments(&state, &buffer, 2, 7),
+            vec![(0, 2, 4), (1, 0, 4), (2, 0, 1)]
+        );
+    }
 }
