@@ -27,6 +27,8 @@ NEEDLES = {
     "rename command": "Rename current file",
     "recycle bin": "Recycle Bin",
     "terminal here": "Open terminal here",
+    "file op name hint": "Type a name first",
+    "folder create enter": "create & enter",
 }
 
 CANDIDATES = [

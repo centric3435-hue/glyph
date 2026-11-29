@@ -16,7 +16,32 @@ mod workspace_watcher;
 mod workspace_worker;
 
 use app::Glyph;
+use std::io::Write;
 use std::path::PathBuf;
+
+/// A release build has no console. Keep the last panic next to the other
+/// debug artifacts so a silent exit is still diagnosable.
+fn install_panic_log() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let path = std::env::temp_dir().join("glyph-crash.log");
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let _ = writeln!(file, "\n=== glyph panic ===");
+            let _ = writeln!(file, "{info}");
+            let _ = writeln!(
+                file,
+                "thread: {:?}",
+                std::thread::current().name().unwrap_or("unnamed")
+            );
+            let _ = writeln!(file, "{}", std::backtrace::Backtrace::force_capture());
+        }
+        previous(info);
+    }));
+}
 
 /// The window/taskbar icon — the app logo, shipped inside the binary.
 fn load_icon() -> Option<eframe::egui::IconData> {
@@ -31,6 +56,7 @@ fn load_icon() -> Option<eframe::egui::IconData> {
 }
 
 fn main() -> eframe::Result<()> {
+    install_panic_log();
     let path = std::env::args().nth(1).map(PathBuf::from);
 
     let mut viewport = eframe::egui::ViewportBuilder::default()

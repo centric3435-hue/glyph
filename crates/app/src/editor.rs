@@ -1329,7 +1329,10 @@ fn line_galley(
 
     let text = buffer.line(row);
     let line_start = buffer.line_start_char(row);
-    let line_end = line_start + text.chars().count();
+    let line_char_count = text.chars().count();
+    let line_end = line_start + line_char_count;
+    let mut byte_bounds: Vec<usize> = text.char_indices().map(|(byte, _)| byte).collect();
+    byte_bounds.push(text.len());
 
     let mut job = egui::text::LayoutJob::default();
     let mut consumed = 0usize;
@@ -1338,8 +1341,8 @@ fn line_galley(
         let mut idx = spans.partition_point(|s| s.end <= line_start);
         while idx < spans.len() && spans[idx].start < line_end {
             let span = &spans[idx];
-            let s = span.start.max(line_start) - line_start;
-            let e = span.end.min(line_end) - line_start;
+            let s = (span.start.max(line_start) - line_start).min(line_char_count);
+            let e = (span.end.min(line_end) - line_start).min(line_char_count);
             idx += 1;
             if e <= s || e <= consumed {
                 continue;
@@ -1347,22 +1350,22 @@ fn line_galley(
             let s = s.max(consumed);
             if s > consumed {
                 job.append(
-                    &text[consumed..s],
+                    &text[byte_bounds[consumed]..byte_bounds[s]],
                     0.0,
                     egui::text::TextFormat::simple(m.font_id.clone(), theme.fg),
                 );
             }
             job.append(
-                &text[s..e],
+                &text[byte_bounds[s]..byte_bounds[e]],
                 0.0,
                 egui::text::TextFormat::simple(m.font_id.clone(), theme.style_color(span.style)),
             );
             consumed = e;
         }
     }
-    if consumed < text.len() {
+    if consumed < line_char_count {
         job.append(
-            &text[consumed..],
+            &text[byte_bounds[consumed]..],
             0.0,
             egui::text::TextFormat::simple(m.font_id.clone(), theme.fg),
         );

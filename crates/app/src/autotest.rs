@@ -1923,27 +1923,55 @@ fn check_current_file_shows_syntax_problems_on_demand() {
 }
 
 #[test]
+fn bom_and_emoji_lines_render_without_panicking() {
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "unicode_bom");
+    let dir = tempfile::Builder::new()
+        .prefix("glyphunicode")
+        .tempdir()
+        .unwrap();
+    let path = dir.path().join("unicode.py");
+    std::fs::write(
+        &path,
+        "\u{feff}def greet(name):\n    return f\"héllo {name} naïve\"\n",
+    )
+    .unwrap();
+
+    h.state_mut().open_file_for_test(path);
+    settle(&mut h, 350); // let tree-sitter deliver spans for the non-ASCII line
+    frames(&mut h, 2);
+    assert!(
+        h.state().line_content(1).contains('é'),
+        "unicode line is intact"
+    );
+    save_png(&mut h, "unicode_bom");
+}
+
+#[test]
 fn new_file_prompt_creates_and_opens_a_file() {
     let sample = sample_py();
     let mut h = harness_with(&sample, "new_file_op");
-    let root = tempfile::Builder::new()
-        .prefix("glyphnewfile")
-        .tempdir()
-        .unwrap();
-    let path = root.path().join("made.py");
+    let current = h.state().current_path().unwrap();
+    let directory = current.parent().unwrap().to_path_buf();
+
     h.state_mut().new_file_for_test();
-    h.state_mut()
-        .set_file_op_input_for_test(&path.to_string_lossy());
     frames(&mut h, 2);
+    assert_eq!(h.state().file_op_name(), "", "new file starts with no name");
+    assert_eq!(h.state().file_op_directory(), directory);
     save_png(&mut h, "new_file_prompt");
+
+    let path = directory.join("made_by_test.py");
+    let _ = std::fs::remove_file(&path);
+    h.state_mut().set_file_op_input_for_test("made_by_test.py");
     h.state_mut().apply_file_op_for_test();
 
-    assert!(path.is_file(), "file created on disk");
+    assert!(path.is_file(), "file created in the current file's folder");
     assert_eq!(
         h.state().current_path().unwrap(),
         path.canonicalize().unwrap(),
         "new file opened"
     );
+    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -1955,8 +1983,14 @@ fn rename_moves_the_file_and_keeps_the_buffer() {
     let _ = std::fs::remove_file(&new);
 
     h.state_mut().rename_current_for_test();
+    frames(&mut h, 2);
+    assert_eq!(
+        h.state().file_op_name(),
+        old.file_name().unwrap().to_string_lossy(),
+        "rename starts from the current filename"
+    );
     h.state_mut()
-        .set_file_op_input_for_test(&new.to_string_lossy());
+        .set_file_op_input_for_test("renamed_by_test.py");
     h.state_mut().apply_file_op_for_test();
 
     assert!(!old.exists(), "old path is gone");
@@ -1992,12 +2026,60 @@ fn new_folder_prompt_creates_an_empty_folder() {
         .prefix("glyphnewfolder")
         .tempdir()
         .unwrap();
+    let anchor = root.path().join("anchor.py");
+    std::fs::write(&anchor, "x = 1\n").unwrap();
+    h.state_mut().open_file_for_test(anchor);
+    settle(&mut h, 100);
     let folder = root.path().join("empty-project");
+
     h.state_mut().new_folder_for_test();
-    h.state_mut()
-        .set_file_op_input_for_test(&folder.to_string_lossy());
+    frames(&mut h, 2);
+    assert_eq!(h.state().file_op_name(), "");
+    assert_eq!(
+        h.state().file_op_directory(),
+        root.path().canonicalize().unwrap()
+    );
+    h.state_mut().set_file_op_input_for_test("empty-project");
     h.state_mut().apply_file_op_for_test();
-    assert!(folder.is_dir(), "empty folder created");
+    assert!(
+        folder.is_dir(),
+        "empty folder created beside the current file"
+    );
+}
+
+#[test]
+fn new_folder_ctrl_enter_creates_and_enters_it() {
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "new_folder_enter");
+    let root = tempfile::Builder::new()
+        .prefix("glyphnewfolderenter")
+        .tempdir()
+        .unwrap();
+    let anchor = root.path().join("anchor.py");
+    std::fs::write(&anchor, "x = 1\n").unwrap();
+    h.state_mut().open_file_for_test(anchor);
+    settle(&mut h, 100);
+    let folder = root.path().join("entered-project");
+
+    h.state_mut().new_folder_for_test();
+    h.state_mut().set_file_op_input_for_test("entered-project");
+    frames(&mut h, 2);
+    key(&h, eframe::egui::Key::Enter, true, false);
+    settle(&mut h, 200);
+
+    assert!(folder.is_dir());
+    assert_eq!(
+        h.state().workspace_root_path().unwrap(),
+        folder.canonicalize().unwrap(),
+        "Ctrl+Enter enters the new folder as the workspace"
+    );
+
+    h.state_mut().new_file_for_test();
+    assert_eq!(
+        h.state().file_op_directory(),
+        folder.canonicalize().unwrap(),
+        "Ctrl+N now creates inside the folder you just entered"
+    );
 }
 
 #[test]

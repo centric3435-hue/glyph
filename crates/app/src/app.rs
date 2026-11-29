@@ -349,7 +349,10 @@ impl FileOpKind {
 struct FileOpState {
     open: bool,
     kind: FileOpKind,
-    input: String,
+    /// Just the name, or a relative path. Never a pre-filled timestamp/untitled.
+    name: String,
+    /// The folder shown under the field; the name resolves against it.
+    directory: PathBuf,
     focus: bool,
     error: Option<String>,
 }
@@ -3198,6 +3201,26 @@ impl Glyph {
         };
     }
 
+    fn default_file_op_directory(&self) -> PathBuf {
+        if let Some(root) = self.workspace_root.as_ref().filter(|root| root.is_dir()) {
+            if let Some(parent) = self
+                .buffer
+                .path()
+                .and_then(Path::parent)
+                .filter(|parent| parent.is_dir() && parent.starts_with(root))
+            {
+                return parent.to_path_buf();
+            }
+            return root.clone();
+        }
+        self.buffer
+            .path()
+            .and_then(Path::parent)
+            .filter(|parent| parent.is_dir())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.browse_root())
+    }
+
     fn open_file_op(&mut self, kind: FileOpKind) {
         self.close_problems();
         self.finder.open = false;
@@ -3205,28 +3228,35 @@ impl Glyph {
         self.save_as.open = false;
         self.search.close_all();
 
-        let input = match kind {
-            FileOpKind::NewFile => self.browse_root().join("untitled.txt"),
-            FileOpKind::NewFolder => self.browse_root().join("new-folder"),
-            FileOpKind::Rename | FileOpKind::Delete => {
-                let Some(path) = self.buffer.path() else {
-                    self.error = Some("no file is open".to_string());
-                    return;
-                };
-                path.to_path_buf()
-            }
+        let current = self.buffer.path().map(Path::to_path_buf);
+        if matches!(kind, FileOpKind::Rename | FileOpKind::Delete) && current.is_none() {
+            self.error = Some("no file is open".to_string());
+            return;
+        }
+        // New things land beside the file you're editing when it belongs to
+        // the current workspace; otherwise the workspace root wins.
+        let directory = self.default_file_op_directory();
+        let name = if kind == FileOpKind::Rename {
+            current
+                .as_deref()
+                .and_then(Path::file_name)
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        } else {
+            String::new()
         };
         self.file_op = FileOpState {
             open: true,
             kind,
-            input: input.to_string_lossy().into_owned(),
+            name,
+            directory,
             focus: true,
             error: None,
         };
     }
 
     fn file_op_target(&self) -> Option<PathBuf> {
-        let raw = self.file_op.input.trim();
+        let raw = self.file_op.name.trim();
         if raw.is_empty() {
             return None;
         }
@@ -3234,22 +3264,17 @@ impl Glyph {
         Some(if path.is_absolute() {
             path
         } else {
-            let base = if self.file_op.kind == FileOpKind::Rename {
-                self.buffer
-                    .path()
-                    .and_then(Path::parent)
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| self.browse_root())
-            } else {
-                self.browse_root()
-            };
-            base.join(path)
+            self.file_op.directory.join(path)
         })
     }
 
-    fn apply_file_op(&mut self) {
+    fn apply_file_op(&mut self, enter: bool) {
+        if self.file_op.kind == FileOpKind::Delete {
+            self.delete_current_file();
+            return;
+        }
         let Some(path) = self.file_op_target() else {
-            self.file_op.error = Some("Enter a path".to_string());
+            self.file_op.error = Some("Type a name first".to_string());
             return;
         };
         match self.file_op.kind {
@@ -3281,8 +3306,12 @@ impl Glyph {
                     Ok(()) => {
                         self.global_index.push_dir(path.clone());
                         self.finder_cache = None;
-                        self.refresh_workspace(true);
                         self.file_op.open = false;
+                        if enter {
+                            self.set_workspace(path);
+                        } else {
+                            self.refresh_workspace(true);
+                        }
                     }
                     Err(error) => self.file_op.error = Some(error.to_string()),
                 }
@@ -3365,8 +3394,10 @@ impl Glyph {
             self.file_op.open = false;
             return;
         }
-        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
-            self.apply_file_op();
+        let create_and_enter = ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Enter));
+        let enter = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+        if create_and_enter || enter {
+            self.apply_file_op(create_and_enter && self.file_op.kind == FileOpKind::NewFolder);
         }
     }
 
@@ -3378,15 +3409,26 @@ impl Glyph {
         let focus = self.file_op.focus;
         self.file_op.focus = false;
         let kind = self.file_op.kind;
+        let directory = clean_path_display(&self.file_op.directory);
+        let delete_path = self
+            .buffer
+            .path()
+            .map(clean_path_display)
+            .unwrap_or_else(|| directory.clone());
+        let target = self
+            .file_op_target()
+            .map(|path| clean_path_display(&path))
+            .unwrap_or_default();
         let frame = self.theme.modal_frame();
-        top_right_modal("glyph-file-op", 1.0)
+        centered_modal("glyph-file-op", 1.0)
             .backdrop_color(faded_backdrop(&self.theme, 120.0, 1.0))
             .frame(frame)
             .show(ctx, |ui| {
+                ui.set_width(520.0);
                 Self::search_frame_body(ui, &self.theme, kind.title(), String::new());
                 if kind == FileOpKind::Delete {
                     ui.label(
-                        egui::RichText::new(clean_path_display(Path::new(&self.file_op.input)))
+                        egui::RichText::new(delete_path.clone())
                             .font(egui::FontId::monospace(12.0))
                             .color(self.theme.fg),
                     );
@@ -3400,10 +3442,25 @@ impl Glyph {
                     Self::labeled_input(
                         ui,
                         &self.theme,
-                        "glyph-file-op-path",
-                        &mut self.file_op.input,
-                        "Full path.",
+                        "glyph-file-op-name",
+                        &mut self.file_op.name,
+                        match kind {
+                            FileOpKind::NewFile => "main.py",
+                            FileOpKind::NewFolder => "new folder name",
+                            _ => "new name",
+                        },
                         focus,
+                    );
+                    ui.add_space(7.0);
+                    let preview = if target.is_empty() {
+                        format!("in {directory}")
+                    } else {
+                        target.clone()
+                    };
+                    ui.label(
+                        egui::RichText::new(preview)
+                            .font(egui::FontId::monospace(11.0))
+                            .color(self.theme.muted),
                     );
                 }
                 if let Some(error) = &self.file_op.error {
@@ -3415,11 +3472,12 @@ impl Glyph {
                     );
                 }
                 ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new(format!("? {}    esc close", kind.action()))
-                        .small()
-                        .color(self.theme.muted),
-                );
+                let hint = if kind == FileOpKind::NewFolder {
+                    "? create    ctrl+enter create & enter    esc close".to_string()
+                } else {
+                    format!("? {}    esc close", kind.action())
+                };
+                ui.label(egui::RichText::new(hint).small().color(self.theme.muted));
             });
     }
 
@@ -4274,11 +4332,19 @@ impl Glyph {
     }
 
     pub(crate) fn set_file_op_input_for_test(&mut self, input: &str) {
-        self.file_op.input = input.to_string();
+        self.file_op.name = input.to_string();
+    }
+
+    pub(crate) fn file_op_name(&self) -> String {
+        self.file_op.name.clone()
+    }
+
+    pub(crate) fn file_op_directory(&self) -> PathBuf {
+        self.file_op.directory.clone()
     }
 
     pub(crate) fn apply_file_op_for_test(&mut self) {
-        self.apply_file_op();
+        self.apply_file_op(false);
     }
 
     pub(crate) fn file_op_open(&self) -> bool {
