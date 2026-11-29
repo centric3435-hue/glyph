@@ -1,0 +1,251 @@
+# glyph — engineering handoff
+
+**Updated:** 2026-11-29  
+**Repo:** `C:\Users\lucas\dev\glyph`  
+**Code commit:** `aedc585`  
+**Installed app:** `%LOCALAPPDATA%\Programs\glyph\glyph.exe`  
+**Status:** installed, running  
+**Tests:** 153 green (89 UI + 64 core), 5 ignored integration/benchmark tests
+
+## Vision and constraints
+
+glyph is a minimal, beautiful, keyboard-first Rust code editor for Windows. It is the user’s daily driver.
+
+Non-negotiable principles:
+
+- No tabs, file tree, sidebar, status bar, minimap, or plugin UI.
+- Dark themes only; calm typography; invisible chrome.
+- Keyboard-first; overlays and palette instead of permanent controls.
+- Auto-save only; no manual save flow.
+- Never block the UI on disk or processes.
+- Startup and typing must stay fast. Prefer cached, capped, background work.
+- On-demand intelligence only; no automatic squiggles or gutter noise.
+- Do not add features that compete with the code surface.
+
+## Stack
+
+- Rust workspace:
+  - `crates/core`: buffer, search, workspace/global indexes, diagnostics, projects.
+  - `crates/app`: eframe/egui 0.37 app, editor, terminal, workers, IPC.
+- Editor is custom-painted; not `egui::TextEdit`.
+- Renderer: **Glow/OpenGL** (`eframe::Renderer::Glow`). This avoided wgpu/WARP crashes and reduced memory.
+- Terminal: ConPTY via `portable-pty`, parsed with `vt100`.
+- File watching: `notify` with debounce.
+- Recycle Bin: `trash`.
+- Windows focus/restore: `windows-sys` (app target-only dependency).
+- `egui_kittest` is a dev-dependency only.
+
+## Build, run, test
+
+```powershell
+cd C:\Users\lucas\dev\glyph
+cargo build --release
+cargo test --release
+cargo test --release -- --ignored
+Copy-Item target\release\glyph-app.exe dist\glyph.exe -Force
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1
+```
+
+- `.cargo/config.toml` pins `RUST_TEST_THREADS = 1`; parallel wgpu test contexts caused access violations.
+- Screenshots from UI tests: `target/autotest/*.png`.
+- String integrity check: `py scripts\check_strings.py`.
+- CI: `.github/workflows/ci.yml` runs fmt check + release tests on Windows. No git remote is configured yet.
+
+## Configuration / data
+
+`%APPDATA%\glyph\`:
+
+- `settings.json` — theme, font size, File Pilot path, project roots, checker overrides, terminal shell, terminal height, optional global word-wrap override.
+- `session.json` — current file, caret, workspace.
+- `recent.json`, `workspaces.json`, `projects.json`.
+- `files.txt` — versioned global index cache (`#glyph-index-v2`, prefix `D|` for directories).
+- `drafts\` — untitled buffers.
+
+Crash log: `%TEMP%\glyph-crash.log`.  
+Editor anomaly log: `%TEMP%\glyph-debug.log`.
+
+## What is done
+
+### Editor
+
+- Custom viewport-only line painting, syntax highlighting via tree-sitter, undo/redo, find/replace, goto line, workspace search.
+- Selection, mouse click/drag, keyboard navigation.
+- Auto-indent after `{`, `(`, `[`, `:`; 4-column Tab stops; Shift+Tab unindent.
+- Ctrl+Backspace/Delete word deletion.
+- Auto-close pairs `() [] {} "" '' \`\``; steps over closers; Backspace removes an empty pair.
+- Ctrl+/ line comments (language-aware).
+- Alt+Up/Down moves lines/selection; Alt+Shift+Down duplicates.
+- **Word wrap**:
+  - Default on for `.md`, `.markdown`, `.txt`, `.rst`; code defaults off.
+  - Alt+Z or palette toggles; preference persisted globally.
+  - Wrapped cursor, click, selection, current-line tint, find underlays, gutter line numbers, vertical scrolling.
+  - PageUp/PageDown move by visual rows, not logical lines, and find matches split correctly across wrap boundaries.
+  - Carets on a wrap boundary attach to the start of the next row instead of snapping back.
+  - Cap: 5,000 lines / 1MB; larger files fall back to horizontal scrolling to protect performance.
+- **Horizontal overflow** for unwrapped code:
+  - Thin 4px scrollbar only when needed.
+  - Shift+wheel, trackpad horizontal, drag/click thumb.
+  - Resize refits to the caret and clamps scroll.
+- **Multi-cursor v1**:
+  - Ctrl+D selects word, then next occurrence.
+  - Typing/paste/Backspace/Delete apply to all carets.
+  - Multi edits are grouped into one undo step.
+  - Esc, click, arrows, Enter/Tab collapse to one caret.
+  - No Alt+click, add-caret-above/below, or multi-copy yet.
+- UTF-8 BOM / Unicode / emoji-safe painting; prior crash fixed.
+- One intentional panic guard logs to `%TEMP%\glyph-crash.log`.
+
+### Finder and files
+
+- Ctrl+O global finder:
+  - All local/removable drives; network drives skipped.
+  - Broad code/text extensions via shared `is_indexable_file`.
+  - Versioned cache with files **and directories**, including empty project containers.
+  - Folder results, exact/prefix ranking, ancestor suppression.
+- Ctrl+P workspace finder:
+  - All indexed workspace code/text types.
+  - Matching workspace folders and workspace root.
+  - “Search all folders” bridge row when nothing local matches.
+  - Folder Enter enters it as workspace.
+- Ctrl+R recent workspaces.
+- File operations:
+  - New file (Ctrl+N), new folder (Ctrl+Shift+N), rename (F2), duplicate, move to Recycle Bin, copy absolute/relative path, reveal in Explorer.
+  - Centered name-only modal; blank for new; live target path preview.
+  - New file/folder targets the current file’s folder when inside the workspace; otherwise workspace root.
+  - Ctrl+Enter on New Folder creates and enters it; subsequent Ctrl+N creates inside it.
+- Workspace watcher:
+  - Debounced create/remove/rename events; ignores content writes.
+  - Keeps Ctrl+P fresh while idle; wakes UI.
+- Workspace/project/index refresh on picker open; deferred warmup by ~900ms.
+
+### Terminal
+
+- Ctrl+T toggles bottom drawer; Ctrl+` alias.
+- Real PowerShell/ConPTY shell; short prompt `folder>`.
+- Theme ANSI palette, resize, scrollback, selection copy, Ctrl+C interrupt, paste.
+- Terminal height persisted.
+- “Open terminal here” in the current file’s folder.
+- Not yet: scrollback search, clickable links, shell picker/WSL, completion notifications.
+
+### OS integration
+
+- Single instance:
+  - Loopback IPC on `127.0.0.1:47831`, bound only while glyph runs.
+  - Server greets with `GLYPH1 <pid>` before accepting a path, so an unrelated local service cannot be mistaken for glyph.
+  - Second launch forwards the path and exits `0`; the existing window opens the file.
+  - The second launch also restores a minimized window and raises it with Win32 `ShowWindow(SW_RESTORE)` + `SetForegroundWindow`, because egui pauses frames while minimized.
+  - If two launches race, the loser of the socket bind retries forwarding instead of opening a second window.
+- Per-user Explorer integration installed by `scripts\install.ps1`:
+  - “Open with glyph” context menu.
+  - Registered in standard Open With list.
+  - No default associations changed.
+- Drag/drop from Explorer/File Pilot confirmed working.
+- Edge/corner resizing via `ViewportCommand::BeginResize`, 4px edges/10px corners; invisible.
+- Borderless window; 12px top drag strip; double-click maximize.
+
+### Performance / current metrics
+
+- Glow renderer:
+  - Warm startup ~94ms.
+  - Working set ~176–200MB.
+- Global index: ~125,316 files, ~39,862 dirs, ~16.3MB cache.
+  - Warm background scan ~3.5s; first cold scan can be much longer on an external drive.
+- Finder is cached/virtualized; workspace scan off UI thread.
+- Word wrap layout is capped; large files stay unwrapped.
+- Startup disk warmup deferred 900ms.
+
+## Key files
+
+- `crates/app/src/app.rs` — UI/state, finders, settings, file ops, terminal panel, IPC polling, wrap toggle.
+- `crates/app/src/editor.rs` — custom editor, wrapping, multi-cursor, painting, input.
+- `crates/app/src/theme.rs` — themes, fonts, modal frames.
+- `crates/app/src/terminal.rs` — ConPTY/vt100 terminal.
+- `crates/app/src/ipc.rs` — single-instance loopback forwarding.
+- `crates/app/src/workspace_watcher.rs` — debounced filesystem watcher.
+- `crates/app/src/index_worker.rs`, `workspace_worker.rs`, `project_worker.rs` — indexing.
+- `crates/core/src/buffer.rs`, `workspace.rs`, `global_index.rs`, `diagnostics.rs`, `projects.rs`.
+- `crates/app/src/autotest.rs` — kittest UI tests and screenshots.
+- `scripts/install.ps1` — install + shortcuts + Explorer integration.
+- `scripts/check_strings.py` — installed binary UTF-8 checks.
+
+## Known limitations / issues
+
+- **Space teleport bug**: historical report of caret jumping to file start on Space. Regression test passes; not reproduced headlessly. Debug log shows many “jumps” that are intentional Home/End/Ctrl+A actions. Needs a real repro.
+- **Multi-cursor**: no Alt+click, Ctrl+Alt+Up/Down, multi-copy, per-caret auto-pair; navigation collapses carets by design.
+- **Single-instance IPC**: fixed port and `GLYPH1 <pid>` handshake. An old glyph version without the greeting is treated as “no instance”. Focus relies on the window title `glyph`; changing the title would break raise/restore.
+- **Open With** context menu is per-user and added by installer; no uninstaller/registry cleanup.
+- **Cold global scan** can be slow on a cold external drive; one-time.
+- **Large files**: word wrap disabled >5k lines/1MB; no explicit UI notice.
+- **CI** not running until a git remote is added.
+- Old `d3d10warp.dll` crash events were from earlier wgpu test binaries; Glow release avoids WARP.
+
+## What to do next
+
+Priority order:
+
+1. **On-demand LSP** — biggest remaining feature.
+   - Lazy per-language server startup; no daemon when unused.
+   - `F12` definition, `Shift+F12` references, `K` hover, `Ctrl+Space` completion.
+   - Results in keyboard overlays; no squiggles/gutter/auto lint.
+   - Auto-detect pyright/pylsp, jdtls, rust-analyzer, typescript-language-server.
+   - Must never block UI; process lifecycle cleanup.
+
+2. **Minimal Git overlay**.
+   - Shell out to `git` rather than libgit dependency.
+   - Status/diff, stage/unstage, commit in an overlay; no persistent gutter/badges.
+
+3. **Terminal quality**.
+   - Scrollback search (Ctrl+Shift+F when terminal focused).
+   - Clickable file paths/URLs.
+   - Shell picker (pwsh/Windows PowerShell/cmd/WSL).
+   - Quiet completion notification when hidden.
+
+4. **Local history/snapshots**.
+   - Periodic autosave snapshots in `%APPDATA%\glyph\history`.
+   - Bounded storage; restore-overlay.
+
+5. **Per-workspace session + favorites**.
+   - Remember last file/caret/scroll per workspace.
+   - Pin favorite projects; remove missing recents.
+
+6. **Multi-cursor v2**.
+   - Alt+click, Ctrl+Alt+Up/Down, select all occurrences, multi-copy.
+   - Wrapped-page navigation correctness.
+
+7. **Performance**.
+   - Incremental project/folder indexing; benchmark 125k-file finder latency.
+   - Profile memory; keep startup under ~150ms.
+   - Large-file stress tests.
+
+8. **Polish / release**.
+   - Accessibility and IME review; high-DPI/multi-monitor.
+   - Configurable keybindings if it can stay out of the way.
+   - CI remote, code signing, auto-update check, uninstaller.
+
+## Testing expectations
+
+- Add UI tests to `autotest.rs` for every user-visible behavior; save screenshots for visual changes.
+- Run `cargo fmt --all`, full `cargo test --release`, string checks, then build/install/relaunch.
+- Real integration checks:
+  - Drag/drop from Explorer.
+  - Edge/corner resize with a real mouse.
+  - Single-instance second launch.
+  - Terminal/PowerShell prompt and command.
+- Ignored tests should be run manually when touching terminal/indexing:
+  - `real_pty_runs_a_command`
+  - `powershell_prompt_shows_only_the_folder_name`
+  - `real_terminal_drawer_shows_a_prompt`
+  - `real_drive_scan_benchmark`
+  - ruff checker integration test.
+
+## Recent commits
+
+```
+aedc585 Make wrapped paging and find markers row-aware and harden single-instance restore
+5aab8ca Clear extra carets after undo/redo to keep cursor positions valid
+c0b92a1 Group multi-cursor edits into one undo step
+96e38f6 Add multi-cursor select-next and single-instance forwarding with Explorer Open With integration and CI
+f8dfd3d Add soft word wrap for prose with Alt+Z toggle, wrapped cursor/selection layout, and persisted wrap preference
+ed7b114 Add horizontal overflow scrolling with a thin scrollbar, Shift+wheel, resize refit, and hover-scoped wheel input
+20ff524 Add OS-backed edge/corner resizing, defer startup warmup, switch to Glow for lower memory and smoother startup
+```
