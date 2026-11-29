@@ -91,6 +91,11 @@ pub struct EditorState {
     /// visible/edited lines reveal more width; no full-file scan on startup.
     max_line_chars: usize,
     last_viewport: Vec2,
+    /// Number of buffer undo entries produced by the last logical edit.
+    /// Multi-cursor typing produces one entry per caret; Ctrl+Z consumes them
+    /// as a single user-visible change.
+    undo_batch: usize,
+    redo_batch: usize,
     /// Soft-wrap preference for this buffer (default on for prose).
     pub(crate) word_wrap: bool,
     wrap_active: bool,
@@ -123,6 +128,8 @@ impl Default for EditorState {
             dragging: false,
             max_line_chars: 0,
             last_viewport: Vec2::ZERO,
+            undo_batch: 1,
+            redo_batch: 1,
             word_wrap: false,
             wrap_active: false,
             wrap_cols: 0,
@@ -1024,6 +1031,8 @@ fn edit_all_cursors(
     for (start, end) in ranges.iter().rev() {
         apply_edit_record(buffer, *start, end - start, text, edits, spans);
     }
+    state.undo_batch = ranges.len().max(1);
+    state.redo_batch = 1;
     set_collapsed_cursors(state, positions);
 }
 
@@ -1067,6 +1076,8 @@ fn delete_all_cursors(
     for (start, end) in unique.iter().rev() {
         apply_edit_record(buffer, *start, end - start, "", edits, spans);
     }
+    state.undo_batch = unique.len().max(1);
+    state.redo_batch = 1;
     set_collapsed_cursors(state, positions);
 }
 
@@ -1081,6 +1092,8 @@ fn insert_text(
         edit_all_cursors(state, buffer, text, edits, spans);
         return;
     }
+    state.undo_batch = 1;
+    state.redo_batch = 1;
     let (a, b) = state.cursor.range();
     let _new_group = buffer.edit(a, b, text);
     let inserted = text.chars().count();
@@ -1185,6 +1198,7 @@ fn toggle_comment(
     let original_head = state.cursor.head;
     let mut shift_anchor = 0isize;
     let mut shift_head = 0isize;
+    let mut changed = 0usize;
 
     // Bottom-up, so earlier line offsets never move under us.
     for line_index in (start_line..=end_line).rev() {
@@ -1205,6 +1219,7 @@ fn toggle_comment(
             }
             let at = line_start + indent;
             apply_edit_record(buffer, at, remove, "", edits, spans);
+            changed += 1;
             if at <= original_anchor {
                 shift_anchor -= remove as isize;
             }
@@ -1214,6 +1229,7 @@ fn toggle_comment(
         } else {
             let at = line_start + indent;
             apply_edit_record(buffer, at, 0, marker, edits, spans);
+            changed += 1;
             if at <= original_anchor {
                 shift_anchor += marker.chars().count() as isize;
             }
@@ -1228,6 +1244,8 @@ fn toggle_comment(
     let head = (original_head as isize + shift_head).clamp(0, len as isize) as usize;
     state.cursor = Cursor { anchor, head };
     state.goal_col = None;
+    state.undo_batch = changed.max(1);
+    state.redo_batch = 1;
     state.galleys.clear();
     state.reveal_cursor = true;
 }
@@ -1239,6 +1257,8 @@ fn move_lines(
     edits: &mut EditLog,
     spans: &mut Option<Arc<Vec<Span>>>,
 ) {
+    state.undo_batch = 1;
+    state.redo_batch = 1;
     let line_count = buffer.line_count();
     if line_count == 0 {
         return;
@@ -1325,6 +1345,8 @@ fn duplicate_lines(
     edits: &mut EditLog,
     spans: &mut Option<Arc<Vec<Span>>>,
 ) {
+    state.undo_batch = 1;
+    state.redo_batch = 1;
     let line_count = buffer.line_count();
     if line_count == 0 {
         return;
@@ -1370,6 +1392,8 @@ fn delete_selection(
     spans: &mut Option<Arc<Vec<Span>>>,
 ) {
     if state.cursor.is_selection() {
+        state.undo_batch = 1;
+        state.redo_batch = 1;
         let (a, b) = state.cursor.range();
         let _new_group = buffer.edit(a, b, "");
         let record = EditRecord {
@@ -1497,28 +1521,59 @@ fn handle_key(
     if mods.ctrl {
         match key {
             Key::Z => {
-                if mods.shift {
-                    if let Some(e) = buffer.redo() {
-                        let record = record_undo_redo(&e);
-                        transform_spans(spans, &record);
-                        edits.push(record);
-                        state.cursor = Cursor::collapsed(e.start + e.inserted.chars().count());
-                    }
-                } else if let Some(e) = buffer.undo() {
+                let count = if mods.shift {
+                    state.redo_batch.max(1)
+                } else {
+                    state.undo_batch.max(1)
+                };
+                let mut applied = 0usize;
+                for _ in 0..count {
+                    let change = if mods.shift {
+                        buffer.redo()
+                    } else {
+                        buffer.undo()
+                    };
+                    let Some(e) = change else {
+                        break;
+                    };
                     let record = record_undo_redo(&e);
                     transform_spans(spans, &record);
                     edits.push(record);
-                    state.cursor = Cursor::collapsed(e.start);
+                    state.cursor = Cursor::collapsed(if mods.shift {
+                        e.start + e.inserted.chars().count()
+                    } else {
+                        e.start
+                    });
+                    applied += 1;
+                }
+                if applied > 0 {
+                    if mods.shift {
+                        state.undo_batch = applied;
+                        state.redo_batch = 1;
+                    } else {
+                        state.redo_batch = applied;
+                        state.undo_batch = 1;
+                    }
                 }
                 after_undo(state, buffer);
                 return;
             }
             Key::Y => {
-                if let Some(e) = buffer.redo() {
+                let count = state.redo_batch.max(1);
+                let mut applied = 0usize;
+                for _ in 0..count {
+                    let Some(e) = buffer.redo() else {
+                        break;
+                    };
                     let record = record_undo_redo(&e);
                     transform_spans(spans, &record);
                     edits.push(record);
                     state.cursor = Cursor::collapsed(e.start + e.inserted.chars().count());
+                    applied += 1;
+                }
+                if applied > 0 {
+                    state.undo_batch = applied;
+                    state.redo_batch = 1;
                 }
                 after_undo(state, buffer);
                 return;
@@ -1549,6 +1604,8 @@ fn handle_key(
                 return;
             }
             Key::Backspace => {
+                state.undo_batch = 1;
+                state.redo_batch = 1;
                 if state.cursor.is_selection() {
                     delete_selection(state, buffer, edits, spans);
                 } else {
@@ -1558,6 +1615,8 @@ fn handle_key(
                 return;
             }
             Key::Delete => {
+                state.undo_batch = 1;
+                state.redo_batch = 1;
                 if state.cursor.is_selection() {
                     delete_selection(state, buffer, edits, spans);
                 } else {
@@ -1604,6 +1663,8 @@ fn handle_key(
                 state.goal_col = None;
                 return;
             }
+            state.undo_batch = 1;
+            state.redo_batch = 1;
             if state.cursor.is_selection() {
                 delete_selection(state, buffer, edits, spans);
             } else if state.cursor.head > 0 {
@@ -1645,6 +1706,8 @@ fn handle_key(
                 state.goal_col = None;
                 return;
             }
+            state.undo_batch = 1;
+            state.redo_batch = 1;
             if state.cursor.is_selection() {
                 delete_selection(state, buffer, edits, spans);
             } else if state.cursor.head < len {

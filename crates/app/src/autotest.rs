@@ -1979,6 +1979,15 @@ fn ctrl_d_selects_next_occurrence_and_types_at_all_carets() {
     assert_eq!(h.state().line_content(0), "ba = 1");
     assert_eq!(h.state().line_content(2), "ba = 3");
 
+    key(&h, eframe::egui::Key::Z, true, false);
+    frames(&mut h, 2);
+    assert_eq!(
+        h.state().line_content(0),
+        "baz = 1",
+        "one undo restores the last multi-cursor action"
+    );
+    assert_eq!(h.state().line_content(2), "baz = 3");
+
     key(&h, eframe::egui::Key::Escape, false, false);
     frames(&mut h, 2);
     assert_eq!(h.state().cursor_count(), 1, "Esc collapses to one caret");
