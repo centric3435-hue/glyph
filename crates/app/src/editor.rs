@@ -1413,6 +1413,7 @@ fn delete_selection(
 
 fn after_undo(state: &mut EditorState, buffer: &Buffer) {
     state.galleys.clear();
+    state.extra_cursors.clear();
     state.cursor = Cursor::collapsed(state.cursor.head.min(buffer.len_chars()));
     state.goal_col = None;
     state.reveal_cursor = true;
