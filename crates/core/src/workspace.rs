@@ -65,6 +65,7 @@ impl WorkspaceIndex {
         }
 
         let mut files = Vec::new();
+        let mut dir_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         let walker = WalkBuilder::new(&root)
             // Include dotfiles (e.g. .env/.config) and allow the ignore
             // walker to read .gitignore itself.
@@ -79,7 +80,18 @@ impl WorkspaceIndex {
 
         for item in walker {
             let Ok(entry) = item else { continue };
-            if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+            if entry.file_type().is_some_and(|kind| kind.is_dir()) {
+                // Record every visited directory, even an empty one. Without
+                // this, a new project container with no files yet is invisible
+                // to Ctrl+P.
+                if entry.depth() > 0 {
+                    if let Ok(relative) = entry.path().strip_prefix(&root) {
+                        let display = normalize_path(relative);
+                        if !display.is_empty() {
+                            dir_set.insert(display);
+                        }
+                    }
+                }
                 continue;
             }
             // The switcher is for code, not for every artefact in the tree:
@@ -104,7 +116,6 @@ impl WorkspaceIndex {
         }
         files.sort_by(|a, b| a.display.cmp(&b.display));
 
-        let mut dir_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for file in &files {
             for (i, c) in file.display.char_indices() {
                 if c == '/' {
@@ -142,8 +153,8 @@ impl WorkspaceIndex {
     }
 
     /// Like [`WorkspaceIndex::search`], but only scores files accepted by
-    /// `keep`. Ctrl+P uses this to search just the four supported types
-    /// instead of ranking every language and filtering afterwards.
+    /// `keep`. Useful when a caller needs a narrower view than the full
+    /// workspace index.
     pub fn search_filtered(
         &self,
         query: &str,
@@ -225,8 +236,22 @@ impl WorkspaceIndex {
                 .cmp(&a.score)
                 .then_with(|| a.display.cmp(&b.display))
         });
-        out.truncate(limit);
-        out
+        // Keep the closest matching folder: a query for a container should
+        // not also list every child whose full path contains the same text.
+        let mut kept: Vec<DirMatch> = Vec::new();
+        for dir in out {
+            if kept
+                .iter()
+                .any(|known| dir.path != known.path && dir.path.starts_with(&known.path))
+            {
+                continue;
+            }
+            kept.push(dir);
+            if kept.len() >= limit {
+                break;
+            }
+        }
+        kept
     }
 
     /// Add a newly created/opened file without rescanning the workspace, so
@@ -716,11 +741,23 @@ mod dir_tests {
     }
 
     #[test]
-    fn no_files_means_no_dirs() {
+    fn empty_directories_are_still_searchable() {
         let temp = tempfile::tempdir().unwrap();
         fs::create_dir_all(temp.path().join("empty")).unwrap();
         let index = WorkspaceIndex::scan(temp.path()).unwrap();
-        assert!(index.search_dirs("", 10).is_empty());
+        let dirs = index.search_dirs("empty", 10);
+        assert_eq!(dirs.len(), 1);
+        assert_eq!(dirs[0].display, "empty/");
+        assert!(dirs[0].path.is_dir());
+        assert_eq!(
+            index
+                .search_dirs("", 10)
+                .iter()
+                .map(|dir| dir.display.as_str())
+                .collect::<Vec<_>>(),
+            ["empty/"],
+            "an empty top-level folder is browsable"
+        );
     }
 
     #[test]

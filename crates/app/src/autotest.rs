@@ -157,6 +157,17 @@ fn key(h: &Harness<Glyph>, key: eframe::egui::Key, ctrl: bool, shift: bool) {
     h.key_press_modifiers(modifiers, key);
 }
 
+fn alt_key(h: &Harness<Glyph>, key: eframe::egui::Key, shift: bool) {
+    let modifiers = eframe::egui::Modifiers {
+        alt: true,
+        ctrl: false,
+        mac_cmd: false,
+        shift,
+        command: false,
+    };
+    h.key_press_modifiers(modifiers, key);
+}
+
 fn click(h: &mut Harness<Glyph>, line: usize, col: usize) {
     let pos = h
         .state()
@@ -1107,8 +1118,8 @@ fn file_finder_lists_workspace_files_immediately() {
         );
     }
     assert!(
-        !results.iter().any(|r| r == "noise.rs"),
-        "only .py/.java/.md/.txt are listed: {results:?}"
+        results.iter().any(|r| r == "noise.rs"),
+        "all indexed code types are listed: {results:?}"
     );
     assert!(
         results.len() > 14,
@@ -1163,6 +1174,36 @@ fn ctrl_p_refreshes_the_workspace_after_external_creation() {
         "Ctrl+P should pick up files created after the last scan: {results:?}"
     );
     save_png(&mut h, "finder_refreshed");
+}
+
+#[test]
+fn watcher_updates_the_workspace_index_without_reopening_ctrl_p() {
+    let sample = sample_py();
+    let (mut h, _config) = harness_with_fresh_config(&sample, "workspace_watcher");
+    let root = tempfile::Builder::new()
+        .prefix("glyphwatch")
+        .tempdir()
+        .unwrap();
+    std::fs::write(root.path().join("existing.py"), "x = 1\n").unwrap();
+    h.state_mut()
+        .start_workspace_for_test(root.path().to_path_buf());
+    settle(&mut h, 400);
+    assert!(h.state().workspace_has_file("existing.py"));
+
+    // A tool/terminal/Explorer creates a file while glyph is running.
+    std::fs::write(root.path().join("watched.py"), "y = 2\n").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        h.step();
+        std::thread::sleep(Duration::from_millis(30));
+        if h.state().workspace_has_file("watched.py") {
+            break;
+        }
+    }
+    assert!(
+        h.state().workspace_has_file("watched.py"),
+        "watcher refreshed the workspace index"
+    );
 }
 
 #[test]
@@ -1272,7 +1313,7 @@ fn native_raw_dropped_file_opens_and_hover_paints() {
 }
 
 #[test]
-fn ctrl_p_finds_files_in_a_workspace_with_no_four_type_files() {
+fn ctrl_p_lists_rust_files_in_a_rust_workspace() {
     let sample = sample_py();
     let (mut h, _config) = harness_with_fresh_config(&sample, "finder_rust_workspace");
     let root = tempfile::Builder::new()
@@ -1294,7 +1335,7 @@ fn ctrl_p_finds_files_in_a_workspace_with_no_four_type_files() {
     );
     assert!(
         results.iter().any(|row| row == "lib.rs"),
-        "all indexed files are browsable when none of the four types exist: {results:?}"
+        "all indexed files are browsable: {results:?}"
     );
 
     h.state_mut().set_finder_query("main");
@@ -1305,6 +1346,117 @@ fn ctrl_p_finds_files_in_a_workspace_with_no_four_type_files() {
         "search falls back to the full workspace index: {results:?}"
     );
     save_png(&mut h, "finder_rust_workspace");
+}
+
+#[test]
+fn empty_project_container_is_found_globally() {
+    let sample = sample_py();
+    let (mut h, _config) = harness_with_fresh_config(&sample, "global_empty_container");
+    let root = tempfile::Builder::new()
+        .prefix("glyphcontainers")
+        .tempdir()
+        .unwrap();
+    let projects = root.path().join("projects");
+    let mine = projects.join("my_projects");
+    let ml = mine.join("ML");
+    std::fs::create_dir_all(&ml).unwrap();
+    let expected = mine.canonicalize().unwrap();
+
+    h.state_mut()
+        .set_global_dirs_for_test(vec![projects, mine.clone(), ml]);
+
+    key(&h, eframe::egui::Key::O, true, false);
+    frames(&mut h, 2);
+    h.state_mut().set_finder_query("my_projects");
+    frames(&mut h, 2);
+    let results = h.state_mut().finder_results();
+    assert!(
+        results.iter().any(|row| row.ends_with("my_projects/")),
+        "an empty container folder is findable: {results:?}"
+    );
+    save_png(&mut h, "global_empty_container");
+
+    key(&h, eframe::egui::Key::Enter, false, false);
+    settle(&mut h, 300);
+    assert_eq!(
+        h.state().workspace_root_path().unwrap(),
+        expected,
+        "Enter opens the empty container as the workspace"
+    );
+}
+
+#[test]
+fn ctrl_p_lists_workspace_folders_and_the_root() {
+    let sample = sample_py();
+    let (mut h, _config) = harness_with_fresh_config(&sample, "workspace_folders");
+    let root = tempfile::Builder::new()
+        .prefix("glyphwsfolders")
+        .tempdir()
+        .unwrap();
+    let workspace = root.path().join("projects");
+    std::fs::create_dir_all(workspace.join("my_projects/ML")).unwrap();
+    std::fs::write(workspace.join("main.py"), "print(1)\n").unwrap();
+    h.state_mut().start_workspace_for_test(workspace.clone());
+    settle(&mut h, 400);
+
+    key(&h, eframe::egui::Key::P, true, false);
+    frames(&mut h, 2);
+    h.state_mut().set_finder_query("my_projects");
+    frames(&mut h, 2);
+    let results = h.state_mut().finder_results();
+    assert!(
+        results.iter().any(|row| row == "my_projects/"),
+        "empty workspace folders are listed while searching: {results:?}"
+    );
+
+    h.state_mut().set_finder_query("projects");
+    frames(&mut h, 2);
+    let results = h.state_mut().finder_results();
+    assert!(
+        results.iter().any(|row| row == "projects/"),
+        "the workspace root itself matches its own name: {results:?}"
+    );
+    save_png(&mut h, "workspace_folders");
+}
+
+#[test]
+fn ctrl_p_offers_a_global_search_when_nothing_is_local() {
+    let sample = sample_py();
+    let (mut h, _config) = harness_with_fresh_config(&sample, "finder_global_bridge");
+    let root = tempfile::Builder::new()
+        .prefix("glyphbridgews")
+        .tempdir()
+        .unwrap();
+    h.state_mut()
+        .start_workspace_for_test(root.path().to_path_buf());
+    settle(&mut h, 250);
+
+    let global_dir = root.path().join("outside/my_projects");
+    std::fs::create_dir_all(&global_dir).unwrap();
+    h.state_mut()
+        .set_global_dirs_for_test(vec![global_dir.clone()]);
+
+    key(&h, eframe::egui::Key::P, true, false);
+    frames(&mut h, 2);
+    h.state_mut().set_finder_query("my_projects");
+    frames(&mut h, 2);
+    let results = h.state_mut().finder_results();
+    assert!(
+        results
+            .iter()
+            .any(|row| row.starts_with("Search all folders for")),
+        "one Enter can search everywhere: {results:?}"
+    );
+
+    key(&h, eframe::egui::Key::Enter, false, false);
+    frames(&mut h, 3);
+    assert!(h.state().finder_mode_global(), "switched to global finder");
+    assert_eq!(h.state().finder_query_text(), "my_projects");
+    let results = h.state_mut().finder_results();
+    assert!(
+        results.iter().any(|row| row.ends_with("my_projects/")),
+        "the global folder result is now visible: {results:?}"
+    );
 }
 
 #[test]
@@ -1768,6 +1920,177 @@ fn check_current_file_shows_syntax_problems_on_demand() {
     key(&h, eframe::egui::Key::Escape, false, false);
     frames(&mut h, 2);
     assert!(!h.state().problems_open());
+}
+
+#[test]
+fn new_file_prompt_creates_and_opens_a_file() {
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "new_file_op");
+    let root = tempfile::Builder::new()
+        .prefix("glyphnewfile")
+        .tempdir()
+        .unwrap();
+    let path = root.path().join("made.py");
+    h.state_mut().new_file_for_test();
+    h.state_mut()
+        .set_file_op_input_for_test(&path.to_string_lossy());
+    frames(&mut h, 2);
+    save_png(&mut h, "new_file_prompt");
+    h.state_mut().apply_file_op_for_test();
+
+    assert!(path.is_file(), "file created on disk");
+    assert_eq!(
+        h.state().current_path().unwrap(),
+        path.canonicalize().unwrap(),
+        "new file opened"
+    );
+}
+
+#[test]
+fn rename_moves_the_file_and_keeps_the_buffer() {
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "rename_file_op");
+    let old = h.state().current_path().unwrap();
+    let new = old.with_file_name("renamed_by_test.py");
+    let _ = std::fs::remove_file(&new);
+
+    h.state_mut().rename_current_for_test();
+    h.state_mut()
+        .set_file_op_input_for_test(&new.to_string_lossy());
+    h.state_mut().apply_file_op_for_test();
+
+    assert!(!old.exists(), "old path is gone");
+    assert!(new.is_file(), "new path exists");
+    assert_eq!(
+        h.state().current_path().unwrap(),
+        new.canonicalize().unwrap(),
+        "buffer follows the rename"
+    );
+}
+
+#[test]
+fn duplicate_current_file_opens_the_copy() {
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "duplicate_file_op");
+    let original = h.state().current_path().unwrap();
+    h.state_mut().duplicate_current_for_test();
+
+    let copy = h.state().current_path().unwrap();
+    assert_ne!(copy, original);
+    assert!(copy.is_file());
+    assert!(
+        copy.file_name().unwrap().to_string_lossy().contains("copy"),
+        "copy naming is obvious: {copy:?}"
+    );
+}
+
+#[test]
+fn new_folder_prompt_creates_an_empty_folder() {
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "new_folder_op");
+    let root = tempfile::Builder::new()
+        .prefix("glyphnewfolder")
+        .tempdir()
+        .unwrap();
+    let folder = root.path().join("empty-project");
+    h.state_mut().new_folder_for_test();
+    h.state_mut()
+        .set_file_op_input_for_test(&folder.to_string_lossy());
+    h.state_mut().apply_file_op_for_test();
+    assert!(folder.is_dir(), "empty folder created");
+}
+
+#[test]
+fn ctrl_slash_toggles_a_line_comment() {
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "toggle_comment");
+    click(&mut h, 6, 0); // "MAX = 42"
+    frames(&mut h, 2);
+
+    key(&h, eframe::egui::Key::Slash, true, false);
+    frames(&mut h, 2);
+    assert_eq!(h.state().line_content(6), "# MAX = 42", "commented");
+
+    key(&h, eframe::egui::Key::Slash, true, false);
+    frames(&mut h, 2);
+    assert_eq!(h.state().line_content(6), "MAX = 42", "uncommented");
+}
+
+#[test]
+fn alt_up_moves_a_line_and_alt_shift_down_duplicates_it() {
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "move_lines");
+    click(&mut h, 7, 0); // "RATIO = 0.75"
+    frames(&mut h, 2);
+
+    alt_key(&h, eframe::egui::Key::ArrowUp, false);
+    frames(&mut h, 2);
+    assert_eq!(h.state().line_content(6), "RATIO = 0.75");
+    assert_eq!(h.state().line_content(7), "MAX = 42");
+    assert_eq!(h.state().line_col().0, 6, "caret follows the moved line");
+
+    alt_key(&h, eframe::egui::Key::ArrowDown, true);
+    frames(&mut h, 2);
+    assert_eq!(h.state().line_content(7), "RATIO = 0.75", "line duplicated");
+    assert_eq!(h.state().line_content(8), "MAX = 42");
+}
+
+#[test]
+fn auto_close_pairs_and_backspace_both() {
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "auto_close");
+    click(&mut h, 1, 0); // blank line
+    frames(&mut h, 2);
+
+    type_text(&h, "(");
+    h.step();
+    assert_eq!(h.state().line_content(1), "()");
+    type_text(&h, "a");
+    h.step();
+    assert_eq!(h.state().line_content(1), "(a)");
+
+    type_text(&h, ")");
+    h.step();
+    assert_eq!(
+        h.state().line_content(1),
+        "(a)",
+        "typing the closing char steps over it"
+    );
+    assert_eq!(h.state().line_col(), (1, 3));
+
+    // Put the caret between a fresh pair and backspace it away.
+    key(&h, eframe::egui::Key::End, false, false);
+    frames(&mut h, 2);
+    type_text(&h, " (");
+    h.step();
+    key(&h, eframe::egui::Key::Backspace, false, false);
+    frames(&mut h, 2);
+    assert_eq!(
+        h.state().line_content(1),
+        "(a) ",
+        "backspace removes both halves of an empty pair"
+    );
+}
+
+#[test]
+fn typing_a_space_never_jumps_the_caret_to_the_start() {
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "space_caret");
+    click(&mut h, 7, 5); // inside "RATIO = 0.75"
+    frames(&mut h, 2);
+    let before = h.state().line_col();
+    assert_eq!(before.0, 7, "caret starts on the clicked line");
+
+    type_text(&h, " ");
+    frames(&mut h, 2);
+    let after = h.state().line_col();
+    assert_eq!(after.0, 7, "Space stays on the line");
+    assert_ne!(after, (0, 0), "Space must not teleport the caret to 0,0");
+    assert_eq!(
+        after.1,
+        before.1 + 1,
+        "Space advances the caret by one column"
+    );
 }
 
 #[test]

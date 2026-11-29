@@ -8,12 +8,13 @@ use crate::project_worker::ProjectWorker;
 use crate::save_worker::SaveHandle;
 use crate::terminal::TerminalState;
 use crate::theme::{Theme, ThemeName};
+use crate::workspace_watcher::WorkspaceWatcher;
 use crate::workspace_worker::WorkspaceWorker;
 use eframe::egui::{self, Color32, Key, Modifiers, TextEdit};
 use glyph_core::buffer::Buffer;
 use glyph_core::diagnostics::{Diagnostic, Severity};
 use glyph_core::fs;
-use glyph_core::global_index::{is_search_path, GlobalIndex};
+use glyph_core::global_index::GlobalIndex;
 use glyph_core::highlight::lang_for_path;
 #[cfg(test)]
 use glyph_core::highlight::{Span, Style};
@@ -38,6 +39,7 @@ const WS_SEARCH_DEBOUNCE: Duration = Duration::from_millis(200);
 const OVERLAY_ANIM: f32 = 0.12; // seconds; soft fade + slide
 /// How often the all-drive Ctrl+O cache may be rebuilt in the background.
 /// The cached results stay visible during a refresh.
+#[cfg(not(test))]
 const GLOBAL_INDEX_MAX_AGE: Duration = Duration::from_secs(2 * 60);
 /// Project folders can appear or disappear at any moment; refresh the
 /// (cheap, depth-bounded) project scan when a picker opens.
@@ -95,6 +97,13 @@ struct Settings {
     /// Optional terminal shell override (program plus arguments).
     #[serde(default)]
     terminal_shell: Option<Vec<String>>,
+    /// Terminal drawer height in pixels, persisted across launches.
+    #[serde(default = "default_terminal_height")]
+    terminal_height: f32,
+}
+
+fn default_terminal_height() -> f32 {
+    320.0
 }
 
 impl Default for Settings {
@@ -106,6 +115,7 @@ impl Default for Settings {
             project_roots: Vec::new(),
             check_commands: HashMap::new(),
             terminal_shell: None,
+            terminal_height: default_terminal_height(),
         }
     }
 }
@@ -254,13 +264,17 @@ enum FinderRow {
     },
     /// A validated absolute path typed into the field.
     GoTo { path: PathBuf, is_dir: bool },
+    /// Ctrl+P found nothing locally; one Enter retries the query globally.
+    SearchEverywhere { query: String },
 }
 
 impl FinderRow {
     fn display(&self) -> String {
         match self {
             FinderRow::File { display, .. } => display.clone(),
-            FinderRow::Workspace { display, .. } => format!("{display}/"),
+            FinderRow::Workspace { display, .. } => {
+                format!("{}/", display.trim_end_matches('/'))
+            }
             FinderRow::GoTo { path, is_dir } => {
                 let shown = clean_path_display(path).replace('\\', "/");
                 if *is_dir {
@@ -268,6 +282,9 @@ impl FinderRow {
                 } else {
                     shown
                 }
+            }
+            FinderRow::SearchEverywhere { query } => {
+                format!("Search all folders for “{query}”")
             }
         }
     }
@@ -277,6 +294,7 @@ impl FinderRow {
             FinderRow::File { path, .. }
             | FinderRow::Workspace { path, .. }
             | FinderRow::GoTo { path, .. } => path,
+            FinderRow::SearchEverywhere { .. } => Path::new(""),
         }
     }
 
@@ -284,6 +302,7 @@ impl FinderRow {
         match self {
             FinderRow::File { score, .. } | FinderRow::Workspace { score, .. } => *score,
             FinderRow::GoTo { .. } => i64::MAX,
+            FinderRow::SearchEverywhere { .. } => i64::MIN,
         }
     }
 }
@@ -294,6 +313,45 @@ struct SaveAsState {
     open: bool,
     path: String,
     focus: bool,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum FileOpKind {
+    #[default]
+    NewFile,
+    NewFolder,
+    Rename,
+    Delete,
+}
+
+impl FileOpKind {
+    fn title(self) -> &'static str {
+        match self {
+            FileOpKind::NewFile => "New file",
+            FileOpKind::NewFolder => "New folder",
+            FileOpKind::Rename => "Rename file",
+            FileOpKind::Delete => "Move to Recycle Bin",
+        }
+    }
+
+    fn action(self) -> &'static str {
+        match self {
+            FileOpKind::NewFile => "create",
+            FileOpKind::NewFolder => "create",
+            FileOpKind::Rename => "rename",
+            FileOpKind::Delete => "delete",
+        }
+    }
+}
+
+/// One small keyboard-only file operation at a time.
+#[derive(Default)]
+struct FileOpState {
+    open: bool,
+    kind: FileOpKind,
+    input: String,
+    focus: bool,
+    error: Option<String>,
 }
 
 /// Ctrl+Shift+P: commands and files in one box.
@@ -370,6 +428,11 @@ fn command_list() -> &'static [CommandDef] {
                 run: |glyph, ctx| glyph.restart_terminal(ctx),
             },
             CommandDef {
+                label: "Open terminal here",
+                shortcut: "",
+                run: |glyph, ctx| glyph.open_terminal_here(ctx),
+            },
+            CommandDef {
                 label: "Replace",
                 shortcut: "Ctrl+H",
                 run: |glyph, _ctx| {
@@ -407,6 +470,46 @@ fn command_list() -> &'static [CommandDef] {
                 label: "Save as…",
                 shortcut: "Ctrl+Shift+S",
                 run: |glyph, _ctx| glyph.open_save_as(),
+            },
+            CommandDef {
+                label: "New file",
+                shortcut: "Ctrl+N",
+                run: |glyph, _ctx| glyph.open_file_op(FileOpKind::NewFile),
+            },
+            CommandDef {
+                label: "New folder",
+                shortcut: "Ctrl+Shift+N",
+                run: |glyph, _ctx| glyph.open_file_op(FileOpKind::NewFolder),
+            },
+            CommandDef {
+                label: "Rename current file",
+                shortcut: "F2",
+                run: |glyph, _ctx| glyph.open_file_op(FileOpKind::Rename),
+            },
+            CommandDef {
+                label: "Duplicate current file",
+                shortcut: "",
+                run: |glyph, _ctx| glyph.duplicate_current_file(),
+            },
+            CommandDef {
+                label: "Move current file to Recycle Bin",
+                shortcut: "",
+                run: |glyph, _ctx| glyph.open_file_op(FileOpKind::Delete),
+            },
+            CommandDef {
+                label: "Copy file path",
+                shortcut: "",
+                run: |glyph, ctx| glyph.copy_current_path(ctx, false),
+            },
+            CommandDef {
+                label: "Copy relative file path",
+                shortcut: "",
+                run: |glyph, ctx| glyph.copy_current_path(ctx, true),
+            },
+            CommandDef {
+                label: "Reveal in Explorer",
+                shortcut: "",
+                run: |glyph, _ctx| glyph.reveal_in_explorer(),
             },
             CommandDef {
                 label: "Find file or folder anywhere",
@@ -895,6 +998,7 @@ pub struct Glyph {
     was_focused: bool,
     last_edit: Option<Instant>,
     workspace_worker: WorkspaceWorker,
+    workspace_watcher: WorkspaceWatcher,
     workspace: Option<WorkspaceIndex>,
     workspace_root: Option<PathBuf>,
     workspace_refreshed_at: Option<Instant>,
@@ -903,7 +1007,7 @@ pub struct Glyph {
     projects: Vec<PathBuf>,
     projects_scanned_at: Option<Instant>,
     project_roots_setting: Vec<String>,
-    /// Every `.py/.java/.md/.txt` on the local drives, for Ctrl+O.
+    /// Every indexed code/text file and folder on the local drives, for Ctrl+O.
     global_index: GlobalIndex,
     index_worker: IndexWorker,
     index_checked_at: Option<Instant>,
@@ -914,6 +1018,7 @@ pub struct Glyph {
     palette: PaletteState,
     recent_workspaces: Vec<PathBuf>,
     save_as: SaveAsState,
+    file_op: FileOpState,
     file_pilot: Option<String>,
     /// Search results cached per query — recomputing the fuzzy rank over the
     /// whole file index every frame was making overlays jank on big projects.
@@ -985,6 +1090,7 @@ impl Glyph {
             was_focused: true,
             last_edit: None,
             workspace_worker: WorkspaceWorker::new(),
+            workspace_watcher: WorkspaceWatcher::new(cc.egui_ctx.clone()),
             workspace: None,
             workspace_root: None,
             workspace_refreshed_at: None,
@@ -1001,6 +1107,7 @@ impl Glyph {
             search: SearchState::default(),
             palette: PaletteState::default(),
             save_as: SaveAsState::default(),
+            file_op: FileOpState::default(),
             file_pilot: settings.file_pilot.clone(),
             recent_workspaces: load_workspaces_in(settings_dir.as_deref()),
             finder_cache: None,
@@ -1014,7 +1121,7 @@ impl Glyph {
             terminal: None,
             terminal_open: false,
             terminal_focus: false,
-            terminal_height: 320.0,
+            terminal_height: settings.terminal_height.clamp(120.0, 900.0),
             terminal_shell: settings.terminal_shell.clone(),
             drop_hover: None,
             #[cfg(test)]
@@ -1138,6 +1245,15 @@ impl Glyph {
         }
     }
 
+    fn any_overlay_open(&self) -> bool {
+        self.finder.open
+            || self.palette.open
+            || self.save_as.open
+            || self.file_op.open
+            || self.problems.open
+            || self.search.any_open()
+    }
+
     /// Where "Save as…" and reveal start: the workspace, the current file's
     /// folder, then home.
     fn browse_root(&self) -> PathBuf {
@@ -1161,6 +1277,7 @@ impl Glyph {
         self.close_problems();
         self.palette.open = false;
         self.save_as.open = false;
+        self.file_op.open = false;
         self.search.close_all();
         self.finder.mode = mode;
         self.finder.open = true;
@@ -1319,6 +1436,7 @@ impl Glyph {
         self.finder.open = false;
         self.palette.open = false;
         self.save_as.open = false;
+        self.file_op.open = false;
         self.search.close_all();
         self.close_problems();
         self.terminal_focus = false;
@@ -1411,20 +1529,35 @@ impl Glyph {
         match mode {
             FinderMode::Files => {
                 if let Some(index) = self.workspace.as_ref() {
-                    // The calm default is the four types the picker promises.
-                    // A workspace with none of them (a Rust/JS project, a new
-                    // scaffold) must not look empty, so fall back to the full
-                    // workspace index for browsing and for searches that find
-                    // nothing in the four types.
-                    let has_search_files =
-                        index.files().iter().any(|file| is_search_path(&file.path));
+                    // Folder rows first when searching: a folder name is as
+                    // important as a file name, and an empty project container
+                    // must not be invisible.
+                    if !q.is_empty() {
+                        if let Some(root) = self.workspace_root.as_ref() {
+                            if let Some(name) = root.file_name() {
+                                let name = name.to_string_lossy();
+                                if glyph_core::workspace::fuzzy_score(&name, &q).is_some() {
+                                    rows.push(FinderRow::Workspace {
+                                        display: format!("{name}/"),
+                                        path: root.clone(),
+                                        score: 10_000,
+                                    });
+                                }
+                            }
+                        }
+                        for dir in index.search_dirs(&q, 5) {
+                            rows.push(FinderRow::Workspace {
+                                display: dir.display,
+                                path: dir.path,
+                                score: dir.score,
+                            });
+                        }
+                    }
+
                     if q.is_empty() {
                         // No search needed: show the workspace's files,
-                        // alphabetically, restricted to the four types.
+                        // alphabetically.
                         for file in index.files() {
-                            if has_search_files && !is_search_path(&file.path) {
-                                continue;
-                            }
                             rows.push(FinderRow::File {
                                 display: file.display.clone(),
                                 path: file.path.clone(),
@@ -1435,26 +1568,13 @@ impl Glyph {
                             }
                         }
                     } else {
-                        // Score only the four supported types; ranking every
-                        // Rust/JS file first and filtering afterwards could
-                        // hide the result the user wanted.
-                        let mut found = index.search_filtered(
+                        for found in index.search_filtered(
                             &q,
                             &self.recent,
                             unix_now(),
                             FINDER_LIMIT,
-                            |file| is_search_path(&file.path),
-                        );
-                        if found.is_empty() {
-                            found = index.search_filtered(
-                                &q,
-                                &self.recent,
-                                unix_now(),
-                                FINDER_LIMIT,
-                                |_| true,
-                            );
-                        }
-                        for found in found {
+                            |_| true,
+                        ) {
                             rows.push(FinderRow::File {
                                 display: found.display,
                                 path: found.path,
@@ -1473,6 +1593,9 @@ impl Glyph {
                         },
                     );
                 }
+                if !q.is_empty() && rows.is_empty() {
+                    rows.push(FinderRow::SearchEverywhere { query: q.clone() });
+                }
             }
             FinderMode::Global => {
                 if !q.is_empty() {
@@ -1481,7 +1604,7 @@ impl Glyph {
                         ranked.push((
                             bonus,
                             FinderRow::Workspace {
-                                display,
+                                display: format!("{}/", display.trim_end_matches('/')),
                                 path,
                                 score: bonus,
                             },
@@ -1516,8 +1639,9 @@ impl Glyph {
                         }
                     }
 
-                    // Folders that contain indexed files, outside project
-                    // interiors (`project/src/...` is not a workspace).
+                    // Every indexed folder, including empty project containers
+                    // and folders whose files are not code/text (node_modules
+                    // and other noise were skipped at scan time).
                     for (rank, index) in self
                         .global_index
                         .search_dirs(&q, 40)
@@ -1525,18 +1649,20 @@ impl Glyph {
                         .enumerate()
                     {
                         let dir = &self.global_index.dirs()[index];
-                        if !self.dir_is_useful(&dir.path) {
-                            continue;
-                        }
+                        // Project interiors are lower-value folder targets
+                        // than a project root, but they must stay findable —
+                        // empty containers and new folders are common.
+                        let interior_penalty = if self.dir_is_useful(&dir.path) {
+                            0
+                        } else {
+                            250
+                        };
                         let display = self.compact_path(&dir.path);
-                        ranked.push((
-                            7_000 - rank as i64 * 5,
-                            FinderRow::Workspace {
-                                display,
-                                path: dir.path.clone(),
-                                score: 0,
-                            },
-                        ));
+                        push_folder(
+                            7_000 - rank as i64 * 5 - interior_penalty,
+                            dir.path.clone(),
+                            display,
+                        );
                     }
 
                     for (rank, index) in self
@@ -1661,6 +1787,12 @@ impl Glyph {
                 } else {
                     self.open_file(path);
                 }
+            }
+            FinderRow::SearchEverywhere { query } => {
+                self.open_finder(FinderMode::Global);
+                self.finder.query = query;
+                self.finder.selected = 0;
+                self.finder_cache = None;
             }
         }
     }
@@ -1903,6 +2035,29 @@ impl Glyph {
                                             }),
                                         )
                                     }
+                                    FinderRow::SearchEverywhere { query } => {
+                                        let mut job = egui::text::LayoutJob::default();
+                                        job.append(
+                                            "Search all folders for ",
+                                            0.0,
+                                            egui::text::TextFormat::simple(
+                                                theme.font_id(),
+                                                theme.muted,
+                                            ),
+                                        );
+                                        job.append(
+                                            &fit_head(
+                                                &format!("“{query}”"),
+                                                budget.saturating_sub(22),
+                                            ),
+                                            0.0,
+                                            egui::text::TextFormat::simple(
+                                                theme.font_id(),
+                                                theme.accent,
+                                            ),
+                                        );
+                                        (job, Some("Ctrl+O".to_string()))
+                                    }
                                 };
                                 let response = finder_result_row(
                                     ui,
@@ -1966,6 +2121,7 @@ impl Glyph {
         // scan from scratch — but it must notice files created since the last
         // index, and still honour the "open a file here" promise.
         if self.workspace_root.as_ref() == Some(&root) && self.workspace.is_some() {
+            self.workspace_watcher.watch(&root);
             self.refresh_workspace(true);
             if auto_open && !inside {
                 let target = self
@@ -1981,6 +2137,7 @@ impl Glyph {
         self.workspace = None;
         self.workspace_refreshed_at = Some(Instant::now());
         self.workspace_error = None;
+        self.workspace_watcher.watch(&root);
         self.workspace_worker.scan(root.clone());
         self.record_workspace(root.clone());
         self.finder_cache = None;
@@ -2180,6 +2337,7 @@ impl Glyph {
     fn open_palette(&mut self) {
         self.close_problems();
         self.finder.open = false;
+        self.file_op.open = false;
         self.search.close_all();
         self.palette.open = true;
         self.palette.query.clear();
@@ -3024,6 +3182,7 @@ impl Glyph {
         self.close_problems();
         self.finder.open = false;
         self.palette.open = false;
+        self.file_op.open = false;
         self.search.close_all();
         let dir = self.browse_root();
         let name = self
@@ -3037,6 +3196,312 @@ impl Glyph {
             path: dir.join(name).to_string_lossy().into_owned(),
             focus: true,
         };
+    }
+
+    fn open_file_op(&mut self, kind: FileOpKind) {
+        self.close_problems();
+        self.finder.open = false;
+        self.palette.open = false;
+        self.save_as.open = false;
+        self.search.close_all();
+
+        let input = match kind {
+            FileOpKind::NewFile => self.browse_root().join("untitled.txt"),
+            FileOpKind::NewFolder => self.browse_root().join("new-folder"),
+            FileOpKind::Rename | FileOpKind::Delete => {
+                let Some(path) = self.buffer.path() else {
+                    self.error = Some("no file is open".to_string());
+                    return;
+                };
+                path.to_path_buf()
+            }
+        };
+        self.file_op = FileOpState {
+            open: true,
+            kind,
+            input: input.to_string_lossy().into_owned(),
+            focus: true,
+            error: None,
+        };
+    }
+
+    fn file_op_target(&self) -> Option<PathBuf> {
+        let raw = self.file_op.input.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(raw);
+        Some(if path.is_absolute() {
+            path
+        } else {
+            let base = if self.file_op.kind == FileOpKind::Rename {
+                self.buffer
+                    .path()
+                    .and_then(Path::parent)
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| self.browse_root())
+            } else {
+                self.browse_root()
+            };
+            base.join(path)
+        })
+    }
+
+    fn apply_file_op(&mut self) {
+        let Some(path) = self.file_op_target() else {
+            self.file_op.error = Some("Enter a path".to_string());
+            return;
+        };
+        match self.file_op.kind {
+            FileOpKind::NewFile => {
+                if path.exists() {
+                    self.file_op.error = Some("That path already exists".to_string());
+                    return;
+                }
+                if let Some(parent) = path.parent() {
+                    if let Err(error) = std::fs::create_dir_all(parent) {
+                        self.file_op.error = Some(error.to_string());
+                        return;
+                    }
+                }
+                match std::fs::write(&path, "") {
+                    Ok(()) => {
+                        self.file_op.open = false;
+                        self.open_file(path);
+                    }
+                    Err(error) => self.file_op.error = Some(error.to_string()),
+                }
+            }
+            FileOpKind::NewFolder => {
+                if path.exists() {
+                    self.file_op.error = Some("That path already exists".to_string());
+                    return;
+                }
+                match std::fs::create_dir_all(&path) {
+                    Ok(()) => {
+                        self.global_index.push_dir(path.clone());
+                        self.finder_cache = None;
+                        self.refresh_workspace(true);
+                        self.file_op.open = false;
+                    }
+                    Err(error) => self.file_op.error = Some(error.to_string()),
+                }
+            }
+            FileOpKind::Rename => {
+                let Some(old) = self.buffer.path().map(Path::to_path_buf) else {
+                    self.file_op.error = Some("no file is open".to_string());
+                    return;
+                };
+                if path == old {
+                    self.file_op.open = false;
+                    return;
+                }
+                if path.exists() {
+                    self.file_op.error = Some("That path already exists".to_string());
+                    return;
+                }
+                if !path.parent().is_some_and(Path::is_dir) {
+                    self.file_op.error = Some("The destination folder does not exist".to_string());
+                    return;
+                }
+                // Never rename unsaved bytes out from under the buffer.
+                self.error = None;
+                self.save_to(old.clone());
+                if let Some(error) = self.error.clone() {
+                    self.file_op.error = Some(error);
+                    return;
+                }
+                match std::fs::rename(&old, &path) {
+                    Ok(()) => {
+                        let path = path.canonicalize().unwrap_or(path);
+                        self.buffer.set_path(Some(path.clone()));
+                        self.buffer.set_clean();
+                        self.global_index.ensure_file(&path);
+                        self.note_workspace_file(&path);
+                        self.refresh_workspace(true);
+                        self.recent.retain(|entry| entry.path != old);
+                        self.record_open(&path);
+                        self.request_highlight(true);
+                        self.finder_cache = None;
+                        save_session(self);
+                        self.file_op.open = false;
+                    }
+                    Err(error) => self.file_op.error = Some(error.to_string()),
+                }
+            }
+            FileOpKind::Delete => self.delete_current_file(),
+        }
+    }
+
+    fn delete_current_file(&mut self) {
+        let Some(path) = self.buffer.path().map(Path::to_path_buf) else {
+            self.file_op.error = Some("no file is open".to_string());
+            return;
+        };
+        match trash::delete(&path) {
+            Ok(()) => {
+                self.recent.retain(|entry| entry.path != path);
+                self.buffer = Buffer::from_text("");
+                self.editor = EditorState::default();
+                self.highlight.spans = None;
+                self.last_edit = None;
+                self.dirty_at = None;
+                self.save_seq = self.save_seq.wrapping_add(1);
+                self.save_rev = self.buffer.revision();
+                self.finder_cache = None;
+                self.refresh_workspace(true);
+                save_session(self);
+                self.file_op.open = false;
+            }
+            Err(error) => self.file_op.error = Some(error.to_string()),
+        }
+    }
+
+    fn update_file_op(&mut self, ui: &mut egui::Ui) {
+        if !self.file_op.open {
+            return;
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.file_op.open = false;
+            return;
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+            self.apply_file_op();
+        }
+    }
+
+    #[allow(deprecated)]
+    fn show_file_op(&mut self, ctx: &egui::Context) {
+        if !self.file_op.open {
+            return;
+        }
+        let focus = self.file_op.focus;
+        self.file_op.focus = false;
+        let kind = self.file_op.kind;
+        let frame = self.theme.modal_frame();
+        top_right_modal("glyph-file-op", 1.0)
+            .backdrop_color(faded_backdrop(&self.theme, 120.0, 1.0))
+            .frame(frame)
+            .show(ctx, |ui| {
+                Self::search_frame_body(ui, &self.theme, kind.title(), String::new());
+                if kind == FileOpKind::Delete {
+                    ui.label(
+                        egui::RichText::new(clean_path_display(Path::new(&self.file_op.input)))
+                            .font(egui::FontId::monospace(12.0))
+                            .color(self.theme.fg),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new("Moves to the Recycle Bin.")
+                            .small()
+                            .color(self.theme.muted),
+                    );
+                } else {
+                    Self::labeled_input(
+                        ui,
+                        &self.theme,
+                        "glyph-file-op-path",
+                        &mut self.file_op.input,
+                        "Full path.",
+                        focus,
+                    );
+                }
+                if let Some(error) = &self.file_op.error {
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(error)
+                            .font(egui::FontId::monospace(11.0))
+                            .color(self.theme.syntax.keyword),
+                    );
+                }
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(format!("? {}    esc close", kind.action()))
+                        .small()
+                        .color(self.theme.muted),
+                );
+            });
+    }
+
+    fn duplicate_current_file(&mut self) {
+        let Some(path) = self.buffer.path().map(Path::to_path_buf) else {
+            self.error = Some("no file is open".to_string());
+            return;
+        };
+        self.error = None;
+        self.save_to(path.clone());
+        if self.error.is_some() {
+            return;
+        }
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        let stem = path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "untitled".to_string());
+        let extension = path
+            .extension()
+            .map(|extension| format!(".{}", extension.to_string_lossy()))
+            .unwrap_or_default();
+        let mut candidate = parent.join(format!("{stem} copy{extension}"));
+        let mut number = 2;
+        while candidate.exists() {
+            candidate = parent.join(format!("{stem} copy {number}{extension}"));
+            number += 1;
+        }
+        match std::fs::copy(&path, &candidate) {
+            Ok(_) => {
+                self.global_index.ensure_file(&candidate);
+                self.open_file(candidate);
+            }
+            Err(error) => self.error = Some(format!("couldn't duplicate: {error}")),
+        }
+    }
+
+    fn copy_current_path(&mut self, ctx: &egui::Context, relative: bool) {
+        let Some(path) = self.buffer.path() else {
+            self.error = Some("no file is open".to_string());
+            return;
+        };
+        let shown = if relative {
+            let base = self
+                .workspace_root
+                .as_deref()
+                .or_else(|| path.parent())
+                .unwrap_or(path);
+            match path.strip_prefix(base) {
+                Ok(rest) => rest.to_string_lossy().replace('\\', "/"),
+                Err(_) => {
+                    self.error = Some("file is outside the workspace".to_string());
+                    return;
+                }
+            }
+        } else {
+            clean_path_display(path)
+        };
+        ctx.copy_text(shown);
+    }
+
+    fn reveal_in_explorer(&mut self) {
+        let Some(path) = self
+            .buffer
+            .path()
+            .map(Path::to_path_buf)
+            .or_else(|| self.workspace_root.clone())
+        else {
+            self.error = Some("nothing to reveal".to_string());
+            return;
+        };
+        let shown = clean_path_display(&path);
+        let argument = format!("/select,{shown}");
+        match std::process::Command::new("explorer.exe")
+            .arg(argument)
+            .spawn()
+        {
+            Ok(_) => self.error = None,
+            Err(error) => self.error = Some(format!("couldn't open Explorer: {error}")),
+        }
     }
 
     /// Ctrl+Shift+E: run the on-demand check for the current file. Never
@@ -3301,6 +3766,10 @@ impl Glyph {
 
     fn spawn_terminal(&mut self, ctx: &egui::Context) {
         let cwd = PathBuf::from(clean_path_display(&self.browse_root()));
+        self.spawn_terminal_at(cwd, ctx);
+    }
+
+    fn spawn_terminal_at(&mut self, cwd: PathBuf, ctx: &egui::Context) {
         match TerminalState::spawn(&cwd, self.terminal_shell.clone(), 24, 80, ctx.clone()) {
             Ok(terminal) => {
                 self.terminal = Some(terminal);
@@ -3325,6 +3794,25 @@ impl Glyph {
         self.terminal_focus = self.terminal_open;
     }
 
+    /// New shell in the current file's folder (falls back to the workspace).
+    fn open_terminal_here(&mut self, ctx: &egui::Context) {
+        self.search.close_all();
+        self.palette.open = false;
+        self.finder.open = false;
+        self.save_as.open = false;
+        self.close_problems();
+        let cwd = self
+            .buffer
+            .path()
+            .and_then(|path| path.parent().map(Path::to_path_buf))
+            .map(|path| PathBuf::from(clean_path_display(&path)))
+            .unwrap_or_else(|| PathBuf::from(clean_path_display(&self.browse_root())));
+        self.terminal = None;
+        self.spawn_terminal_at(cwd, ctx);
+        self.terminal_open = self.terminal.is_some();
+        self.terminal_focus = self.terminal_open;
+    }
+
     fn handle_terminal_input(&mut self, ui: &mut egui::Ui) {
         if !self.terminal_open || !self.terminal_focus {
             return;
@@ -3343,6 +3831,7 @@ impl Glyph {
         let theme = self.theme.clone();
         let focused = self.terminal_focus;
         let mut clicked = false;
+        let mut save_height = false;
 
         egui::Panel::bottom("glyph-terminal")
             .exact_size(self.terminal_height)
@@ -3359,6 +3848,9 @@ impl Glyph {
                 if response.dragged() {
                     self.terminal_height =
                         (self.terminal_height - response.drag_delta().y).clamp(120.0, max_height);
+                }
+                if response.drag_stopped() {
+                    save_height = true;
                 }
                 ui.painter().hline(
                     handle_rect.x_range(),
@@ -3396,6 +3888,9 @@ impl Glyph {
         if clicked {
             self.terminal_focus = true;
             self.close_problems();
+        }
+        if save_height {
+            save_settings(self);
         }
     }
 
@@ -3730,6 +4225,15 @@ impl Glyph {
         self.workspace.is_some()
     }
 
+    pub(crate) fn workspace_has_file(&self, name: &str) -> bool {
+        self.workspace.as_ref().is_some_and(|index| {
+            index
+                .files()
+                .iter()
+                .any(|file| file.display.ends_with(name))
+        })
+    }
+
     pub(crate) fn workspace_root_path(&self) -> Option<PathBuf> {
         self.workspace_root.clone()
     }
@@ -3745,6 +4249,48 @@ impl Glyph {
     pub(crate) fn set_global_index_for_test(&mut self, paths: Vec<PathBuf>) {
         self.global_index = GlobalIndex::from_paths(paths);
         self.finder_cache = None;
+    }
+
+    pub(crate) fn set_global_dirs_for_test(&mut self, dirs: Vec<PathBuf>) {
+        self.global_index = GlobalIndex::default();
+        self.global_index.extend_dirs(dirs);
+        self.finder_cache = None;
+    }
+
+    pub(crate) fn finder_query_text(&self) -> String {
+        self.finder.query.clone()
+    }
+
+    pub(crate) fn finder_mode_global(&self) -> bool {
+        self.finder.mode == FinderMode::Global
+    }
+
+    pub(crate) fn new_file_for_test(&mut self) {
+        self.open_file_op(FileOpKind::NewFile);
+    }
+
+    pub(crate) fn new_folder_for_test(&mut self) {
+        self.open_file_op(FileOpKind::NewFolder);
+    }
+
+    pub(crate) fn set_file_op_input_for_test(&mut self, input: &str) {
+        self.file_op.input = input.to_string();
+    }
+
+    pub(crate) fn apply_file_op_for_test(&mut self) {
+        self.apply_file_op();
+    }
+
+    pub(crate) fn file_op_open(&self) -> bool {
+        self.file_op.open
+    }
+
+    pub(crate) fn rename_current_for_test(&mut self) {
+        self.open_file_op(FileOpKind::Rename);
+    }
+
+    pub(crate) fn duplicate_current_for_test(&mut self) {
+        self.duplicate_current_file();
     }
 
     pub(crate) fn current_path(&self) -> Option<PathBuf> {
@@ -3869,6 +4415,16 @@ impl eframe::App for Glyph {
         } else if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::S)) {
             self.flush_save();
         }
+        if !self.any_overlay_open() {
+            if ui.input_mut(|i| i.consume_key(shift_ctrl, Key::N)) {
+                self.open_file_op(FileOpKind::NewFolder);
+            } else if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::N)) {
+                self.open_file_op(FileOpKind::NewFile);
+            }
+            if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F2)) {
+                self.open_file_op(FileOpKind::Rename);
+            }
+        }
         if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Q)) {
             self.quit(ui.ctx());
         }
@@ -3912,6 +4468,11 @@ impl eframe::App for Glyph {
 
         self.update_search(ui);
         self.update_palette(ui);
+
+        self.workspace_watcher.poll();
+        if self.workspace_watcher.take_due() {
+            self.refresh_workspace(true);
+        }
 
         if let Some(result) = self.workspace_worker.poll() {
             match result {
@@ -3966,6 +4527,10 @@ impl eframe::App for Glyph {
                     self.global_index.extend(files);
                     self.finder_cache = None;
                 }
+                IndexEvent::Dirs(dirs) => {
+                    self.global_index.extend_dirs(dirs);
+                    self.finder_cache = None;
+                }
                 IndexEvent::Progress { .. } => {
                     self.finder_cache = None;
                 }
@@ -3988,16 +4553,13 @@ impl eframe::App for Glyph {
 
         self.update_finder(ui);
         self.update_problems(ui);
+        self.update_file_op(ui);
         self.update_save_as(ui);
 
         // Borderless window: a whisper-thin strip at the top drags it.
         self.drag_strip(ui);
         self.terminal_panel(ui);
-        let overlay_open = self.finder.open
-            || self.palette.open
-            || self.save_as.open
-            || self.problems.open
-            || self.search.any_open();
+        let overlay_open = self.any_overlay_open();
         let find_markers = self.find_markers();
 
         let interaction = egui::CentralPanel::default()
@@ -4088,6 +4650,7 @@ impl eframe::App for Glyph {
         self.show_palette(ui.ctx());
         self.show_finder(ui.ctx());
         self.show_problems(ui.ctx());
+        self.show_file_op(ui.ctx());
         self.show_save_as(ui.ctx());
         self.show_drop_overlay(ui.ctx());
 
@@ -4181,6 +4744,7 @@ fn save_settings(app: &Glyph) {
         project_roots: app.project_roots_setting.clone(),
         check_commands: app.check_commands.clone(),
         terminal_shell: app.terminal_shell.clone(),
+        terminal_height: app.terminal_height,
     };
     if std::fs::create_dir_all(&root).is_err() {
         return;

@@ -249,7 +249,7 @@ pub fn show(
                     continue; // shortcuts like Ctrl+S must not type "s"
                 }
                 if !text.is_empty() {
-                    insert_text(state, buffer, &text, &mut edits, spans);
+                    insert_typed(state, buffer, &text, &mut edits, spans);
                 }
             }
             Event::Paste(text) => insert_text(state, buffer, &text, &mut edits, spans),
@@ -576,6 +576,84 @@ fn delete_span(
     state.reveal_cursor = true;
 }
 
+fn matching_close(open: char) -> Option<char> {
+    match open {
+        '(' => Some(')'),
+        '[' => Some(']'),
+        '{' => Some('}'),
+        '"' => Some('"'),
+        '\'' => Some('\''),
+        '`' => Some('`'),
+        _ => None,
+    }
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+/// Typing path with the small conveniences expected of a code editor:
+/// bracket/quote pairs and stepping over an existing closing character.
+fn insert_typed(
+    state: &mut EditorState,
+    buffer: &mut Buffer,
+    text: &str,
+    edits: &mut EditLog,
+    spans: &mut Option<Arc<Vec<Span>>>,
+) {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() == 1 {
+        let ch = chars[0];
+        if let Some(close) = matching_close(ch) {
+            // Apostrophes inside words are apostrophes, not quote pairs.
+            if ch == '\''
+                && state.cursor.head > 0
+                && buffer
+                    .char_at(state.cursor.head - 1)
+                    .is_some_and(is_word_char)
+            {
+                insert_text(state, buffer, text, edits, spans);
+                return;
+            }
+            if state.cursor.is_selection() {
+                let (a, b) = state.cursor.range();
+                let selected = buffer.slice(a, b);
+                let selected_len = selected.chars().count();
+                insert_text(
+                    state,
+                    buffer,
+                    &format!("{ch}{selected}{close}"),
+                    edits,
+                    spans,
+                );
+                state.cursor = Cursor {
+                    anchor: a + 1,
+                    head: a + 1 + selected_len,
+                };
+                state.galleys.clear();
+                state.reveal_cursor = true;
+                return;
+            }
+            insert_text(state, buffer, &format!("{ch}{close}"), edits, spans);
+            state.cursor = Cursor::collapsed(state.cursor.head.saturating_sub(1));
+            state.galleys.clear();
+            state.reveal_cursor = true;
+            return;
+        }
+        if matches!(ch, ')' | ']' | '}' | '"' | '\'' | '`')
+            && !state.cursor.is_selection()
+            && buffer.char_at(state.cursor.head) == Some(ch)
+        {
+            state.cursor = Cursor::collapsed(state.cursor.head + 1);
+            state.goal_col = None;
+            state.galleys.clear();
+            state.reveal_cursor = true;
+            return;
+        }
+    }
+    insert_text(state, buffer, text, edits, spans);
+}
+
 fn insert_text(
     state: &mut EditorState,
     buffer: &mut Buffer,
@@ -595,6 +673,265 @@ fn insert_text(
     transform_spans(spans, &record);
     edits.push(record);
     state.cursor = Cursor::collapsed(a + inserted);
+    state.goal_col = None;
+    state.galleys.clear();
+    state.reveal_cursor = true;
+}
+
+/// Line range touched by the cursor/selection. A selection ending at column
+/// zero does not steal the next line.
+fn selected_lines(state: &EditorState, buffer: &Buffer) -> (usize, usize) {
+    let (anchor, head) = state.cursor.range();
+    let start = buffer.line_col(anchor).0;
+    let end_char = if head > anchor {
+        head.saturating_sub(1)
+    } else {
+        head
+    };
+    (start, buffer.line_col(end_char).0.max(start))
+}
+
+fn comment_marker(path: Option<&std::path::Path>) -> Option<&'static str> {
+    let extension = path
+        .and_then(|path| path.extension())
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "py" | "pyi" | "sh" | "bash" | "zsh" | "fish" | "ps1" | "psm1" | "rb" | "yaml" | "yml"
+        | "toml" | "r" | "jl" | "nix" | "dockerfile" | "makefile" => Some("# "),
+        "sql" | "lua" => Some("-- "),
+        "bat" | "cmd" => Some("REM "),
+        "ini" | "cfg" | "conf" | "properties" => Some("; "),
+        "md" | "markdown" | "txt" | "rst" => None,
+        _ => Some("// "),
+    }
+}
+
+fn apply_edit_record(
+    buffer: &mut Buffer,
+    start: usize,
+    remove: usize,
+    insert: &str,
+    edits: &mut EditLog,
+    spans: &mut Option<Arc<Vec<Span>>>,
+) {
+    let _ = buffer.edit(start, start + remove, insert);
+    let record = EditRecord {
+        start,
+        removed: remove,
+        inserted: insert.chars().count(),
+        multiline: insert.contains('\n') || remove > 0,
+    };
+    transform_spans(spans, &record);
+    edits.push(record);
+}
+
+fn toggle_comment(
+    state: &mut EditorState,
+    buffer: &mut Buffer,
+    edits: &mut EditLog,
+    spans: &mut Option<Arc<Vec<Span>>>,
+) {
+    let Some(marker) = comment_marker(buffer.path()) else {
+        return;
+    };
+    let marker_only = marker.trim_end();
+    let (start_line, end_line) = selected_lines(state, buffer);
+    let lines: Vec<String> = (start_line..=end_line)
+        .map(|line| buffer.line(line))
+        .collect();
+    let mut non_empty = 0usize;
+    let mut commented = 0usize;
+    for line in &lines {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() {
+            continue;
+        }
+        non_empty += 1;
+        if trimmed.starts_with(marker_only) {
+            commented += 1;
+        }
+    }
+    let uncomment = non_empty > 0 && commented == non_empty;
+
+    let original_anchor = state.cursor.anchor;
+    let original_head = state.cursor.head;
+    let mut shift_anchor = 0isize;
+    let mut shift_head = 0isize;
+
+    // Bottom-up, so earlier line offsets never move under us.
+    for line_index in (start_line..=end_line).rev() {
+        let line = &lines[line_index - start_line];
+        let line_start = buffer.line_start_char(line_index);
+        let indent = line
+            .chars()
+            .take_while(|ch| *ch == ' ' || *ch == '\t')
+            .count();
+        if uncomment {
+            let after = &line[indent..];
+            if !after.starts_with(marker_only) {
+                continue;
+            }
+            let mut remove = marker_only.chars().count();
+            if after.chars().nth(remove) == Some(' ') {
+                remove += 1;
+            }
+            let at = line_start + indent;
+            apply_edit_record(buffer, at, remove, "", edits, spans);
+            if at <= original_anchor {
+                shift_anchor -= remove as isize;
+            }
+            if at <= original_head {
+                shift_head -= remove as isize;
+            }
+        } else {
+            let at = line_start + indent;
+            apply_edit_record(buffer, at, 0, marker, edits, spans);
+            if at <= original_anchor {
+                shift_anchor += marker.chars().count() as isize;
+            }
+            if at <= original_head {
+                shift_head += marker.chars().count() as isize;
+            }
+        }
+    }
+
+    let len = buffer.len_chars();
+    let anchor = (original_anchor as isize + shift_anchor).clamp(0, len as isize) as usize;
+    let head = (original_head as isize + shift_head).clamp(0, len as isize) as usize;
+    state.cursor = Cursor { anchor, head };
+    state.goal_col = None;
+    state.galleys.clear();
+    state.reveal_cursor = true;
+}
+
+fn move_lines(
+    state: &mut EditorState,
+    buffer: &mut Buffer,
+    up: bool,
+    edits: &mut EditLog,
+    spans: &mut Option<Arc<Vec<Span>>>,
+) {
+    let line_count = buffer.line_count();
+    if line_count == 0 {
+        return;
+    }
+    let (start_line, end_line) = selected_lines(state, buffer);
+    if up && start_line == 0 {
+        return;
+    }
+    if !up && end_line + 1 >= line_count {
+        return;
+    }
+
+    let block_start = buffer.line_start_char(start_line);
+    let block_end = if end_line + 1 < line_count {
+        buffer.line_start_char(end_line + 1)
+    } else {
+        buffer.len_chars()
+    };
+    let block = buffer.slice(block_start, block_end);
+    if block.is_empty() {
+        return;
+    }
+
+    let (replace_start, replace_end, new_text, new_block_start) = if up {
+        let prev_start = buffer.line_start_char(start_line - 1);
+        let prev = buffer.slice(prev_start, block_start);
+        let new_text = if block.ends_with('\n') {
+            format!("{block}{prev}")
+        } else {
+            let separator = if prev.ends_with("\r\n") { "\r\n" } else { "\n" };
+            format!("{block}{separator}{}", prev.trim_end_matches(['\n', '\r']))
+        };
+        (prev_start, block_end, new_text, prev_start)
+    } else {
+        let next_start = block_end;
+        let next_end = if end_line + 2 < line_count {
+            buffer.line_start_char(end_line + 2)
+        } else {
+            buffer.len_chars()
+        };
+        let next = buffer.slice(next_start, next_end);
+        let (new_text, shifted_start) = if block.ends_with('\n') {
+            if next.ends_with('\n') {
+                (format!("{next}{block}"), block_start + next.chars().count())
+            } else {
+                let separator = if block.ends_with("\r\n") {
+                    "\r\n"
+                } else {
+                    "\n"
+                };
+                (
+                    format!("{next}{separator}{}", block.trim_end_matches(['\n', '\r'])),
+                    block_start + next.chars().count() + separator.chars().count(),
+                )
+            }
+        } else {
+            return;
+        };
+        (block_start, next_end, new_text, shifted_start)
+    };
+
+    let head_offset = state.cursor.head.saturating_sub(block_start);
+    let anchor_offset = state.cursor.anchor.saturating_sub(block_start);
+    apply_edit_record(
+        buffer,
+        replace_start,
+        replace_end.saturating_sub(replace_start),
+        &new_text,
+        edits,
+        spans,
+    );
+    state.cursor = Cursor {
+        anchor: (new_block_start + anchor_offset).min(buffer.len_chars()),
+        head: (new_block_start + head_offset).min(buffer.len_chars()),
+    };
+    state.goal_col = None;
+    state.galleys.clear();
+    state.reveal_cursor = true;
+}
+
+fn duplicate_lines(
+    state: &mut EditorState,
+    buffer: &mut Buffer,
+    edits: &mut EditLog,
+    spans: &mut Option<Arc<Vec<Span>>>,
+) {
+    let line_count = buffer.line_count();
+    if line_count == 0 {
+        return;
+    }
+    let (start_line, end_line) = selected_lines(state, buffer);
+    let block_start = buffer.line_start_char(start_line);
+    let block_end = if end_line + 1 < line_count {
+        buffer.line_start_char(end_line + 1)
+    } else {
+        buffer.len_chars()
+    };
+    let block = buffer.slice(block_start, block_end);
+    if block.is_empty() {
+        return;
+    }
+    let has_newline = block.ends_with('\n');
+    let insert = if has_newline {
+        block
+    } else {
+        format!("\n{block}")
+    };
+    let duplicate_start = if has_newline {
+        block_end
+    } else {
+        block_end + 1
+    };
+    let head_offset = state.cursor.head.saturating_sub(block_start);
+    let anchor_offset = state.cursor.anchor.saturating_sub(block_start);
+    apply_edit_record(buffer, block_end, 0, &insert, edits, spans);
+    state.cursor = Cursor {
+        anchor: (duplicate_start + anchor_offset).min(buffer.len_chars()),
+        head: (duplicate_start + head_offset).min(buffer.len_chars()),
+    };
     state.goal_col = None;
     state.galleys.clear();
     state.reveal_cursor = true;
@@ -694,6 +1031,10 @@ fn handle_key(
                 state.reveal_cursor = true;
                 return;
             }
+            Key::Slash => {
+                toggle_comment(state, buffer, edits, spans);
+                return;
+            }
             Key::ArrowLeft => {
                 jump_word(state, buffer, false, mods.shift);
                 return;
@@ -732,6 +1073,15 @@ fn handle_key(
         }
     }
 
+    if mods.alt && matches!(key, Key::ArrowUp | Key::ArrowDown) {
+        if mods.shift {
+            duplicate_lines(state, buffer, edits, spans);
+        } else {
+            move_lines(state, buffer, key == Key::ArrowUp, edits, spans);
+        }
+        return;
+    }
+
     match key {
         Key::Enter => {
             let indent = auto_indent(buffer, state.cursor.head);
@@ -747,17 +1097,33 @@ fn handle_key(
             if state.cursor.is_selection() {
                 delete_selection(state, buffer, edits, spans);
             } else if state.cursor.head > 0 {
-                let a = state.cursor.head - 1;
-                let _new_group = buffer.edit(a, state.cursor.head, "");
-                let record = EditRecord {
-                    start: a,
-                    removed: 1,
-                    inserted: 0,
-                    multiline: false,
-                };
-                transform_spans(spans, &record);
-                edits.push(record);
-                state.cursor = Cursor::collapsed(a);
+                let head = state.cursor.head;
+                let previous = buffer.char_at(head - 1);
+                let next = buffer.char_at(head);
+                if previous.is_some_and(|open| matching_close(open) == next) {
+                    let _ = buffer.edit(head - 1, head + 1, "");
+                    let record = EditRecord {
+                        start: head - 1,
+                        removed: 2,
+                        inserted: 0,
+                        multiline: false,
+                    };
+                    transform_spans(spans, &record);
+                    edits.push(record);
+                    state.cursor = Cursor::collapsed(head - 1);
+                } else {
+                    let a = head - 1;
+                    let _new_group = buffer.edit(a, head, "");
+                    let record = EditRecord {
+                        start: a,
+                        removed: 1,
+                        inserted: 0,
+                        multiline: false,
+                    };
+                    transform_spans(spans, &record);
+                    edits.push(record);
+                    state.cursor = Cursor::collapsed(a);
+                }
                 state.galleys.clear();
                 state.reveal_cursor = true;
             }

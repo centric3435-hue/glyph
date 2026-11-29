@@ -22,6 +22,11 @@ NEEDLES = {
     "terminal exited": "Shell exited",
     "drop overlay": "Drop to open",
     "workspace refreshing": "Refreshing workspace",
+    "new file command": "New file",
+    "new folder command": "New folder",
+    "rename command": "Rename current file",
+    "recycle bin": "Recycle Bin",
+    "terminal here": "Open terminal here",
 }
 
 CANDIDATES = [

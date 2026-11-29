@@ -5,7 +5,8 @@
 //! results in batches so search works while the drives are still being read.
 
 use glyph_core::global_index::{
-    drives, parse_cache, scan_roots, GlobalFile, GlobalIndex, MAX_FILES,
+    drives, parse_cache, scan_roots_with_dirs, GlobalFile, GlobalIndex, CACHE_HEADER,
+    CACHE_VERSION, DIR_PREFIX, MAX_DIRS, MAX_FILES,
 };
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -18,6 +19,8 @@ pub enum IndexEvent {
     Replaced(GlobalIndex),
     /// First-run stream, delivered while scanning.
     Batch(Vec<GlobalFile>),
+    /// First-run directory stream, delivered while scanning.
+    Dirs(Vec<PathBuf>),
     Progress {
         files: usize,
     },
@@ -118,62 +121,92 @@ fn cache_is_fresh(cache: &Path, max_age: Duration) -> bool {
 }
 
 fn run(tx: &Sender<IndexEvent>, cache: &Path, max_age: Duration, force: bool) {
-    // Cached entries first: searchable from the very first frame.
+    // Cached entries first: searchable from the very first frame. Old caches
+    // (before directory indexing and broad types) load their files but always
+    // trigger the rescan below.
     let mut loaded_cache = false;
     if let Ok(bytes) = std::fs::read(cache) {
-        let paths = parse_cache(&bytes);
-        if !paths.is_empty() {
-            let index = GlobalIndex::from_paths(paths);
-            let count = index.len();
+        let cached = parse_cache(&bytes);
+        if !cached.files.is_empty() || !cached.dirs.is_empty() {
+            let mut index = GlobalIndex::from_paths(cached.files);
+            index.extend_dirs(cached.dirs);
+            let count = index.files().len();
             if tx.send(IndexEvent::Replaced(index)).is_err() {
                 return;
             }
             loaded_cache = true;
-            if !force && cache_is_fresh(cache, max_age) {
+            if cached.version >= CACHE_VERSION && !force && cache_is_fresh(cache, max_age) {
                 let _ = tx.send(IndexEvent::Done { files: count });
                 return;
             }
         }
     }
 
-    let mut writer = cache_writer(cache);
+    let writer = std::cell::RefCell::new(cache_writer(cache));
+    if let Some(writer) = writer.borrow_mut().as_mut() {
+        let _ = writeln!(writer, "{CACHE_HEADER}");
+    }
     let mut all: Vec<GlobalFile> = Vec::new();
+    let mut all_dirs: Vec<PathBuf> = Vec::new();
     let mut batch: Vec<GlobalFile> = Vec::new();
+    let mut dir_batch: Vec<PathBuf> = Vec::new();
     let mut total = 0usize;
 
-    let count = scan_roots(&drives(), MAX_FILES, |path| {
-        if let Some(writer) = writer.as_mut() {
-            let _ = writeln!(writer, "{}", path.display());
-        }
-        let file = GlobalFile::new(path);
-        if loaded_cache {
-            // Refreshing under an existing index: swap at the end so the
-            // current results are never cleared mid-scan.
-            all.push(file);
-        } else {
-            batch.push(file);
-            if batch.len() >= 2_000 {
-                let _ = tx.send(IndexEvent::Batch(std::mem::take(&mut batch)));
+    let (count, _dirs) = scan_roots_with_dirs(
+        &drives(),
+        MAX_FILES,
+        MAX_DIRS,
+        |path| {
+            if let Some(writer) = writer.borrow_mut().as_mut() {
+                let _ = writeln!(writer, "{}", path.display());
             }
-        }
-        total += 1;
-        if total % 500 == 0 {
-            let _ = tx.send(IndexEvent::Progress { files: total });
-        }
-    });
+            let file = GlobalFile::new(path);
+            if loaded_cache {
+                // Refreshing under an existing index: swap at the end so the
+                // current results are never cleared mid-scan.
+                all.push(file);
+            } else {
+                batch.push(file);
+                if batch.len() >= 2_000 {
+                    let _ = tx.send(IndexEvent::Batch(std::mem::take(&mut batch)));
+                }
+            }
+            total += 1;
+            if total % 500 == 0 {
+                let _ = tx.send(IndexEvent::Progress { files: total });
+            }
+        },
+        |path| {
+            if let Some(writer) = writer.borrow_mut().as_mut() {
+                let _ = writeln!(writer, "{DIR_PREFIX}{}", path.display());
+            }
+            if loaded_cache {
+                all_dirs.push(path);
+            } else {
+                dir_batch.push(path);
+                if dir_batch.len() >= 2_000 {
+                    let _ = tx.send(IndexEvent::Dirs(std::mem::take(&mut dir_batch)));
+                }
+            }
+        },
+    );
 
-    if let Some(writer) = writer.as_mut() {
+    if let Some(writer) = writer.borrow_mut().as_mut() {
         let _ = writer.flush();
     }
     // Flush whatever is left to the UI before announcing completion.
     if !batch.is_empty() {
         let _ = tx.send(IndexEvent::Batch(std::mem::take(&mut batch)));
     }
+    if !dir_batch.is_empty() {
+        let _ = tx.send(IndexEvent::Dirs(std::mem::take(&mut dir_batch)));
+    }
     finish_cache(cache);
 
     if loaded_cache {
         let mut index = GlobalIndex::default();
         index.extend(all);
+        index.extend_dirs(all_dirs);
         let _ = tx.send(IndexEvent::Replaced(index));
     }
     let _ = tx.send(IndexEvent::Progress { files: count });
@@ -206,7 +239,7 @@ mod tests {
             PathBuf::from(r"C:\work\app\main.py"),
             PathBuf::from(r"C:\work\notes.md"),
         ]);
-        std::fs::write(&cache, cache_bytes(seed.files())).unwrap();
+        std::fs::write(&cache, cache_bytes(seed.files(), &[])).unwrap();
 
         let mut worker = IndexWorker::new();
         worker.start(cache, Duration::from_secs(3600));

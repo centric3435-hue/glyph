@@ -1,19 +1,25 @@
-//! The drive-wide file index behind Ctrl+O.
+//! The drive-wide file and folder index behind Ctrl+O.
 //!
-//! Only names/paths are stored — no file contents — and only four
-//! extensions for now. Search is name-first with a path-segment fallback,
-//! so hundreds of thousands of entries still filter within a frame.
+//! Only names/paths are stored — no file contents. Search is name-first with
+//! a path fallback, so hundreds of thousands of entries still filter within a
+//! frame. Directories are indexed explicitly, not inferred from files, so
+//! empty project containers are findable too.
 
-use crate::workspace::is_noisy_dir_name;
+use crate::workspace::{is_indexable_file, is_noisy_dir_name};
 use ignore::WalkBuilder;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-/// Extensions the global index covers for now.
-pub const SEARCH_EXTENSIONS: &[&str] = &["py", "java", "md", "txt"];
+/// Cache schema. Version 2 added explicit directories and the broad code/text
+/// extension set; older caches are still readable but trigger one rescan.
+pub const CACHE_VERSION: u32 = 2;
+pub const CACHE_HEADER: &str = "#glyph-index-v2";
+pub const DIR_PREFIX: &str = "D|";
 
 /// Hard cap so a pathological drive cannot exhaust memory.
 pub const MAX_FILES: usize = 1_000_000;
+/// Directories are tiny compared with files, but still bounded.
+pub const MAX_DIRS: usize = 300_000;
 
 #[derive(Clone, Debug)]
 pub struct GlobalFile {
@@ -77,11 +83,33 @@ fn normalize_path(path: PathBuf) -> PathBuf {
 #[derive(Clone, Debug)]
 pub struct GlobalDir {
     pub path: PathBuf,
+    /// Lowercase full path, for path-fragment queries.
     pub lower: Box<str>,
+    /// Lowercase final component, for fast name matching.
+    pub name_lower: Box<str>,
 }
 
-/// In-memory index of allowed files across all scanned roots, plus the
-/// unique folders that contain them.
+impl GlobalDir {
+    fn new(path: PathBuf) -> Self {
+        let path = normalize_path(path);
+        let name_lower = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let lower = path
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        Self {
+            path,
+            lower: lower.into_boxed_str(),
+            name_lower: name_lower.into_boxed_str(),
+        }
+    }
+}
+
+/// In-memory index of code/text files across all scanned roots, plus every
+/// non-noisy directory encountered (including empty project containers).
 #[derive(Clone, Debug, Default)]
 pub struct GlobalIndex {
     files: Vec<GlobalFile>,
@@ -105,24 +133,30 @@ impl GlobalIndex {
             return;
         }
         if let Some(parent) = path.parent() {
-            if self.seen_dirs.insert(parent.to_path_buf()) {
-                self.dirs.push(GlobalDir {
-                    path: parent.to_path_buf(),
-                    lower: parent
-                        .to_string_lossy()
-                        .replace('\\', "/")
-                        .to_ascii_lowercase()
-                        .into_boxed_str(),
-                });
-            }
+            self.push_dir(parent.to_path_buf());
         }
         self.files.push(GlobalFile::new(path));
     }
 
-    /// Add a file if it is one of the indexed types and not already present.
+    /// Add a file if it is an indexable code/text type and not already present.
     pub fn ensure_file(&mut self, path: &Path) {
         if is_search_path(path) {
             self.push(path.to_path_buf());
+        }
+    }
+
+    /// Add a directory explicitly. This is what makes empty folders findable.
+    pub fn push_dir(&mut self, path: PathBuf) {
+        let path = normalize_path(path);
+        if !self.seen_dirs.insert(path.clone()) {
+            return;
+        }
+        self.dirs.push(GlobalDir::new(path));
+    }
+
+    pub fn extend_dirs(&mut self, dirs: impl IntoIterator<Item = PathBuf>) {
+        for dir in dirs {
+            self.push_dir(dir);
         }
     }
 
@@ -133,16 +167,7 @@ impl GlobalIndex {
                 continue;
             }
             if let Some(parent) = path.parent() {
-                if self.seen_dirs.insert(parent.to_path_buf()) {
-                    self.dirs.push(GlobalDir {
-                        path: parent.to_path_buf(),
-                        lower: parent
-                            .to_string_lossy()
-                            .replace('\\', "/")
-                            .to_ascii_lowercase()
-                            .into_boxed_str(),
-                    });
-                }
+                self.push_dir(parent.to_path_buf());
             }
             self.files.push(GlobalFile::new(path));
         }
@@ -240,11 +265,7 @@ impl GlobalIndex {
         let cap = limit.saturating_mul(20).max(limit);
         let q_path = q.replace('\\', "/");
         for (index, dir) in self.dirs.iter().enumerate() {
-            let name = dir
-                .path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_ascii_lowercase())
-                .unwrap_or_default();
+            let name = dir.name_lower.as_ref();
             let score = if name == q {
                 1000
             } else if name.starts_with(&q) {
@@ -265,29 +286,32 @@ impl GlobalIndex {
             sb.cmp(sa)
                 .then_with(|| self.dirs[*a].lower.len().cmp(&self.dirs[*b].lower.len()))
         });
-        ranked.truncate(limit);
-        ranked.into_iter().map(|(_, index)| index).collect()
+        // A query that names a folder should not also list every descendant
+        // whose full path happens to contain the same text.
+        let mut kept: Vec<usize> = Vec::new();
+        for (_, index) in ranked {
+            let path = &self.dirs[index].path;
+            if kept.iter().any(|known| {
+                let parent = &self.dirs[*known].path;
+                path != parent && path.starts_with(parent)
+            }) {
+                continue;
+            }
+            kept.push(index);
+            if kept.len() >= limit {
+                break;
+            }
+        }
+        kept
     }
 }
 
-fn is_search_file(name: &str) -> bool {
-    let Some((_, extension)) = name.rsplit_once('.') else {
-        return false;
-    };
-    SEARCH_EXTENSIONS
-        .iter()
-        .any(|wanted| extension.eq_ignore_ascii_case(wanted))
-}
-
-/// The four extensions Ctrl+P lists and Ctrl+O indexes.
+/// Code/text types everywhere. Kept identical to the workspace index so a
+/// file is never listed in one finder and missing from the other.
 pub fn is_search_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
-            SEARCH_EXTENSIONS
-                .iter()
-                .any(|wanted| extension.eq_ignore_ascii_case(wanted))
-        })
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(is_indexable_file)
 }
 
 /// True for fixed, removable and RAM disks. Network drives and empty CD
@@ -322,10 +346,24 @@ pub fn drives() -> Vec<PathBuf> {
     drives
 }
 
-/// Walk roots and report every allowed file. Errors are skipped; the scan is
-/// bounded by `max_files`. Safe on a background thread.
-pub fn scan_roots(roots: &[PathBuf], max_files: usize, mut on_file: impl FnMut(PathBuf)) -> usize {
-    let mut count = 0usize;
+/// Walk roots and report every indexable file. Kept for callers that do not
+/// need directories.
+pub fn scan_roots(roots: &[PathBuf], max_files: usize, on_file: impl FnMut(PathBuf)) -> usize {
+    scan_roots_with_dirs(roots, max_files, usize::MAX, on_file, |_| {}).0
+}
+
+/// Walk roots and report every indexable file and every non-noisy directory
+/// (including empty folders). Errors are skipped; both counts are bounded.
+/// Safe on a background thread.
+pub fn scan_roots_with_dirs(
+    roots: &[PathBuf],
+    max_files: usize,
+    max_dirs: usize,
+    mut on_file: impl FnMut(PathBuf),
+    mut on_dir: impl FnMut(PathBuf),
+) -> (usize, usize) {
+    let mut files = 0usize;
+    let mut dirs = 0usize;
     for root in roots {
         if !root.is_dir() {
             continue;
@@ -347,38 +385,73 @@ pub fn scan_roots(roots: &[PathBuf], max_files: usize, mut on_file: impl FnMut(P
             .build();
         for item in walker {
             let Ok(entry) = item else { continue };
-            if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+            if entry.file_type().is_some_and(|kind| kind.is_dir()) {
+                if entry.depth() > 0 && dirs < max_dirs {
+                    on_dir(entry.path().to_path_buf());
+                    dirs += 1;
+                }
                 continue;
             }
             let Some(name) = entry.file_name().to_str() else {
                 continue;
             };
-            if !is_search_file(name) {
+            if !is_indexable_file(name) {
                 continue;
             }
             on_file(entry.path().to_path_buf());
-            count += 1;
-            if count >= max_files {
-                return count;
+            files += 1;
+            if files >= max_files {
+                return (files, dirs);
             }
         }
     }
-    count
+    (files, dirs)
 }
 
-/// Parse a `files.txt` cache: one absolute path per line.
-pub fn parse_cache(bytes: &[u8]) -> Vec<PathBuf> {
-    String::from_utf8_lossy(bytes)
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(PathBuf::from)
-        .collect()
+/// Parse a `files.txt` cache. Version-2 files carry an explicit directory
+/// section (`D|path`); older caches contain only file paths and are readable
+/// but marked stale so the next scan can add directories and new types.
+#[derive(Debug, Default)]
+pub struct CachedIndex {
+    pub version: u32,
+    pub files: Vec<PathBuf>,
+    pub dirs: Vec<PathBuf>,
 }
 
-/// Serialise the index for `files.txt`.
-pub fn cache_bytes(files: &[GlobalFile]) -> Vec<u8> {
-    let mut out = String::with_capacity(files.len() * 96);
+pub fn parse_cache(bytes: &[u8]) -> CachedIndex {
+    let text = String::from_utf8_lossy(bytes);
+    let mut cache = CachedIndex::default();
+    for (index, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if index == 0 && line.starts_with("#glyph-index-v") {
+            cache.version = line
+                .trim_start_matches("#glyph-index-v")
+                .parse()
+                .unwrap_or(0);
+            continue;
+        }
+        if let Some(dir) = line.strip_prefix(DIR_PREFIX) {
+            cache.dirs.push(PathBuf::from(dir));
+        } else {
+            cache.files.push(PathBuf::from(line));
+        }
+    }
+    cache
+}
+
+/// Serialise the index for `files.txt` (versioned header, then dirs/files).
+pub fn cache_bytes(files: &[GlobalFile], dirs: &[PathBuf]) -> Vec<u8> {
+    let mut out = String::with_capacity((files.len() + dirs.len()) * 96 + 32);
+    out.push_str(CACHE_HEADER);
+    out.push('\n');
+    for dir in dirs {
+        out.push_str(DIR_PREFIX);
+        out.push_str(&dir.to_string_lossy());
+        out.push('\n');
+    }
     for file in files {
         out.push_str(&file.path.to_string_lossy());
         out.push('\n');
@@ -399,7 +472,7 @@ mod tests {
     }
 
     #[test]
-    fn scans_only_the_allowed_extensions_and_skips_noise() {
+    fn scans_broad_code_text_types_and_skips_noise() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         put(root, "a/main.py");
@@ -407,20 +480,49 @@ mod tests {
         put(root, "a/notes.md");
         put(root, "a/readme.txt");
         put(root, "a/main.rs");
+        put(root, "a/app.ts");
         put(root, "node_modules/pkg/index.md");
         put(root, "Windows/system.md");
 
         let mut found = Vec::new();
         let count = scan_roots(&[root.to_path_buf()], 10_000, |path| found.push(path));
-        assert_eq!(count, 4, "four allowed files: {found:?}");
+        assert_eq!(count, 6, "all code/text files: {found:?}");
         assert!(found.iter().any(|p| p.ends_with("main.py")));
-        assert!(!found.iter().any(|p| p.ends_with("main.rs")));
+        assert!(found.iter().any(|p| p.ends_with("main.rs")));
+        assert!(found.iter().any(|p| p.ends_with("app.ts")));
         assert!(!found
             .iter()
             .any(|p| p.to_string_lossy().contains("node_modules")));
         assert!(!found
             .iter()
             .any(|p| p.to_string_lossy().contains("Windows")));
+    }
+
+    #[test]
+    fn empty_directories_are_indexed_and_searchable() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let empty = root.join("projects/my_projects/ML");
+        fs::create_dir_all(&empty).unwrap();
+
+        let mut files = Vec::new();
+        let mut dirs = Vec::new();
+        let (file_count, dir_count) = scan_roots_with_dirs(
+            &[root.to_path_buf()],
+            10_000,
+            10_000,
+            |path| files.push(path),
+            |path| dirs.push(path),
+        );
+        assert_eq!(file_count, 0);
+        assert_eq!(dir_count, 3, "projects, my_projects, ML: {dirs:?}");
+        assert!(dirs.iter().any(|path| path.ends_with("my_projects")));
+
+        let mut index = GlobalIndex::default();
+        index.extend_dirs(dirs);
+        assert_eq!(index.search_dirs("my_projects", 10).len(), 1);
+        assert_eq!(index.search_dirs("my", 10).len(), 1);
+        assert_eq!(index.search_dirs("ML", 10).len(), 1);
     }
 
     #[test]
@@ -486,26 +588,49 @@ mod tests {
     }
 
     #[test]
-    fn ensure_file_dedupes_and_filters() {
+    fn ensure_file_dedupes_and_accepts_code_types() {
         let mut index = GlobalIndex::default();
         let py = PathBuf::from(r"C:\work\a.py");
         index.ensure_file(&py);
         index.ensure_file(&py);
         assert_eq!(index.len(), 1);
         index.ensure_file(&PathBuf::from(r"C:\work\a.rs"));
-        assert_eq!(index.len(), 1, "only the four extensions are indexed");
+        assert_eq!(index.len(), 2, "Rust files are indexed too");
     }
 
     #[test]
-    fn cache_roundtrip() {
+    #[ignore = "walks every local drive"]
+    fn real_drive_scan_benchmark() {
+        let started = std::time::Instant::now();
+        let (files, dirs) = scan_roots_with_dirs(&drives(), MAX_FILES, MAX_DIRS, |_| {}, |_| {});
+        eprintln!(
+            "global scan: {files} files, {dirs} dirs in {:?}",
+            started.elapsed()
+        );
+        assert!(files > 0, "found files on this machine");
+    }
+
+    #[test]
+    fn cache_roundtrip_includes_dirs_and_version() {
         let index = GlobalIndex::from_paths([
             PathBuf::from(r"C:\a\one.txt"),
             PathBuf::from(r"C:\b\two.md"),
         ]);
-        let bytes = cache_bytes(index.files());
+        let dirs = vec![PathBuf::from(r"C:\a\project\empty")];
+        let bytes = cache_bytes(index.files(), &dirs);
         let parsed = parse_cache(&bytes);
-        assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[0], index.files()[0].path);
-        assert!(parsed[0].ends_with("one.txt"));
+        assert_eq!(parsed.version, CACHE_VERSION);
+        assert_eq!(parsed.files.len(), 2);
+        assert_eq!(parsed.files[0], index.files()[0].path);
+        assert!(parsed.files[0].ends_with("one.txt"));
+        assert_eq!(parsed.dirs, dirs);
+    }
+
+    #[test]
+    fn old_cache_is_still_readable_but_has_no_dirs() {
+        let parsed = parse_cache(b"C:\\a\\one.txt\nC:\\b\\two.md\n");
+        assert_eq!(parsed.version, 0);
+        assert_eq!(parsed.files.len(), 2);
+        assert!(parsed.dirs.is_empty());
     }
 }

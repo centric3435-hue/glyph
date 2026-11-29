@@ -12,6 +12,7 @@ mod project_worker;
 mod save_worker;
 mod terminal;
 mod theme;
+mod workspace_watcher;
 mod workspace_worker;
 
 use app::Glyph;
