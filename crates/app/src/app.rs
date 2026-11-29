@@ -1005,6 +1005,11 @@ pub struct Glyph {
     workspace: Option<WorkspaceIndex>,
     workspace_root: Option<PathBuf>,
     workspace_refreshed_at: Option<Instant>,
+    /// Background project/index warmup starts after the first frames, so the
+    /// window appears immediately and typing never competes with a cold disk.
+    warmup_at: Instant,
+    warmed_up: bool,
+    index_started: bool,
     project_worker: ProjectWorker,
     /// Project roots discovered by the background scan, cached on disk.
     projects: Vec<PathBuf>,
@@ -1097,6 +1102,9 @@ impl Glyph {
             workspace: None,
             workspace_root: None,
             workspace_refreshed_at: None,
+            warmup_at: Instant::now(),
+            warmed_up: false,
+            index_started: false,
             project_worker: ProjectWorker::new(),
             projects: load_projects_in(settings_dir.as_deref()),
             projects_scanned_at: None,
@@ -1133,12 +1141,6 @@ impl Glyph {
             error,
         };
         app.request_highlight(true);
-        // Warm the workspace picker with a background project scan (tests
-        // inject their project list instead of touching the real disk).
-        #[cfg(not(test))]
-        app.start_project_scan();
-        #[cfg(not(test))]
-        app.start_global_index();
         if let Some(path) = initial_path {
             app.record_open(&path);
         } else {
@@ -2277,6 +2279,10 @@ impl Glyph {
 
     #[cfg(not(test))]
     fn start_global_index(&mut self) {
+        if self.index_started {
+            return;
+        }
+        self.index_started = true;
         if let Some(cache) = self.file_index_cache() {
             self.index_worker.start(cache, GLOBAL_INDEX_MAX_AGE);
             self.index_checked_at = Some(Instant::now());
@@ -2289,6 +2295,10 @@ impl Glyph {
 
     #[cfg(not(test))]
     fn ensure_global_index_fresh(&mut self) {
+        if !self.index_started {
+            self.start_global_index();
+            return;
+        }
         let stale = self
             .index_checked_at
             .is_none_or(|at| at.elapsed() >= GLOBAL_INDEX_MAX_AGE);
@@ -2307,6 +2317,7 @@ impl Glyph {
         if self.index_worker.busy {
             return;
         }
+        self.index_started = true;
         if let Some(cache) = self.file_index_cache() {
             self.index_worker.rescan(cache);
             self.index_checked_at = Some(Instant::now());
@@ -4077,17 +4088,112 @@ impl Glyph {
         None
     }
 
+    /// Invisible resize hit-zones. Delegating to the OS resize loop via
+    /// `BeginResize` is much smoother than changing the window size frame by
+    /// frame, and it keeps the borderless design unchanged.
+    #[allow(deprecated)]
+    fn window_edge_resize(&self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+            return;
+        }
+        let screen = ctx.content_rect();
+        let edge = 4.0;
+        let corner = 10.0;
+        let zones = [
+            (
+                egui::Rect::from_min_max(
+                    egui::pos2(screen.left(), screen.top()),
+                    egui::pos2(screen.right(), screen.top() + edge),
+                ),
+                egui::ResizeDirection::North,
+                egui::CursorIcon::ResizeNorth,
+            ),
+            (
+                egui::Rect::from_min_max(
+                    egui::pos2(screen.left(), screen.bottom() - edge),
+                    egui::pos2(screen.right(), screen.bottom()),
+                ),
+                egui::ResizeDirection::South,
+                egui::CursorIcon::ResizeSouth,
+            ),
+            (
+                egui::Rect::from_min_max(
+                    egui::pos2(screen.left(), screen.top()),
+                    egui::pos2(screen.left() + edge, screen.bottom()),
+                ),
+                egui::ResizeDirection::West,
+                egui::CursorIcon::ResizeWest,
+            ),
+            (
+                egui::Rect::from_min_max(
+                    egui::pos2(screen.right() - edge, screen.top()),
+                    egui::pos2(screen.right(), screen.bottom()),
+                ),
+                egui::ResizeDirection::East,
+                egui::CursorIcon::ResizeEast,
+            ),
+            (
+                egui::Rect::from_min_max(
+                    screen.min,
+                    egui::pos2(screen.left() + corner, screen.top() + corner),
+                ),
+                egui::ResizeDirection::NorthWest,
+                egui::CursorIcon::ResizeNorthWest,
+            ),
+            (
+                egui::Rect::from_min_max(
+                    egui::pos2(screen.right() - corner, screen.top()),
+                    egui::pos2(screen.right(), screen.top() + corner),
+                ),
+                egui::ResizeDirection::NorthEast,
+                egui::CursorIcon::ResizeNorthEast,
+            ),
+            (
+                egui::Rect::from_min_max(
+                    egui::pos2(screen.left(), screen.bottom() - corner),
+                    egui::pos2(screen.left() + corner, screen.bottom()),
+                ),
+                egui::ResizeDirection::SouthWest,
+                egui::CursorIcon::ResizeSouthWest,
+            ),
+            (
+                egui::Rect::from_min_max(
+                    egui::pos2(screen.right() - corner, screen.bottom() - corner),
+                    screen.max,
+                ),
+                egui::ResizeDirection::SouthEast,
+                egui::CursorIcon::ResizeSouthEast,
+            ),
+        ];
+
+        for (index, (rect, direction, cursor)) in zones.into_iter().enumerate() {
+            egui::Area::new(egui::Id::new(("glyph-window-resize", index)))
+                .order(egui::Order::Foreground)
+                .fixed_pos(rect.min)
+                .show(ctx, |ui| {
+                    let (_, response) = ui.allocate_exact_size(rect.size(), egui::Sense::drag());
+                    if response.hovered() {
+                        ui.ctx().set_cursor_icon(cursor);
+                    }
+                    if response.drag_started() {
+                        ui.ctx()
+                            .send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
+                    }
+                });
+        }
+    }
+
     /// Borderless windows have no title bar; this invisible strip is the
-    /// grab handle (and double-click maximises). Nine pixels of calm — no
+    /// grab handle (and double-click maximises). Twelve pixels of calm — no
     /// separator line, so it reads as empty space.
     fn drag_strip(&mut self, ui: &mut egui::Ui) {
         egui::Panel::top("glyph-drag")
-            .exact_size(9.0)
+            .exact_size(12.0)
             .show_separator_line(false)
             .frame(egui::Frame::NONE.fill(self.theme.bg))
             .show(ui, |ui| {
                 let response = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), 9.0),
+                    egui::vec2(ui.available_width(), 12.0),
                     egui::Sense::click_and_drag(),
                 );
                 if response.1.drag_started() {
@@ -4401,6 +4507,15 @@ impl eframe::App for Glyph {
             }
         }
         self.handle_native_drops(ui.ctx());
+        if !self.warmed_up {
+            if self.warmup_at.elapsed() >= Duration::from_millis(900) {
+                self.warmed_up = true;
+                self.start_project_scan();
+                self.start_global_index();
+            } else {
+                ui.ctx().request_repaint_after(Duration::from_millis(250));
+            }
+        }
 
         // Theme & font-size controls. `+` is Shift+= on most layouts, so
         // accept both for zoom-in, and plain/shifted `-` for zoom-out.
@@ -4719,6 +4834,7 @@ impl eframe::App for Glyph {
         self.show_file_op(ui.ctx());
         self.show_save_as(ui.ctx());
         self.show_drop_overlay(ui.ctx());
+        self.window_edge_resize(ui.ctx());
 
         // Alt+F4 / taskbar close: never lose the last keystrokes.
         if ui.ctx().input(|i| i.viewport().close_requested()) {
