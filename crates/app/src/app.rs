@@ -4,6 +4,7 @@ use crate::check_worker::{CheckRequest, CheckWorker};
 use crate::editor::{self, EditorState, FindMarker};
 use crate::highlight_worker::HighlightHandle;
 use crate::index_worker::{IndexEvent, IndexWorker};
+use crate::ipc::IpcMessage;
 use crate::project_worker::ProjectWorker;
 use crate::save_worker::SaveHandle;
 use crate::terminal::TerminalState;
@@ -1065,6 +1066,7 @@ pub struct Glyph {
     terminal_height: f32,
     terminal_shell: Option<Vec<String>>,
     word_wrap_setting: Option<bool>,
+    ipc: Option<std::sync::mpsc::Receiver<IpcMessage>>,
     /// The item currently hovering over the window during a native drag.
     drop_hover: Option<PathBuf>,
     /// Pins the hover pill in UI tests (native drag events are not synthetic).
@@ -1078,6 +1080,10 @@ pub struct Glyph {
 impl Glyph {
     pub fn new(cc: &eframe::CreationContext<'_>, path: Option<PathBuf>) -> Self {
         Self::new_with_config(cc, path, None)
+    }
+
+    pub fn set_ipc(&mut self, receiver: Option<std::sync::mpsc::Receiver<IpcMessage>>) {
+        self.ipc = receiver;
     }
 
     pub fn new_with_config(
@@ -1156,6 +1162,7 @@ impl Glyph {
             terminal_height: settings.terminal_height.clamp(120.0, 900.0),
             terminal_shell: settings.terminal_shell.clone(),
             word_wrap_setting: settings.word_wrap,
+            ipc: None,
             drop_hover: None,
             #[cfg(test)]
             drop_hover_for_test: None,
@@ -4281,6 +4288,10 @@ impl Glyph {
         self.editor.word_wrap_enabled()
     }
 
+    pub(crate) fn cursor_count(&self) -> usize {
+        self.editor.cursor_count()
+    }
+
     #[cfg(test)]
     #[cfg(test)]
     pub(crate) fn selection(&self) -> (usize, usize) {
@@ -4562,6 +4573,30 @@ impl eframe::App for Glyph {
             }
         }
         self.handle_native_drops(ui.ctx());
+        let ipc_messages: Vec<IpcMessage> = self
+            .ipc
+            .as_ref()
+            .map(|receiver| std::iter::from_fn(|| receiver.try_recv().ok()).collect())
+            .unwrap_or_default();
+        for message in ipc_messages {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+            if let IpcMessage::Open(Some(path)) = message {
+                self.finder.open = false;
+                self.palette.open = false;
+                self.save_as.open = false;
+                self.file_op.open = false;
+                self.search.close_all();
+                self.close_problems();
+                self.terminal_focus = false;
+                if path.is_dir() {
+                    self.set_workspace(path);
+                } else if path.is_file() {
+                    self.open_global_file(path);
+                }
+            }
+        }
         if !self.warmed_up {
             if self.warmup_at.elapsed() >= Duration::from_millis(900) {
                 self.warmed_up = true;

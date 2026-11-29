@@ -78,6 +78,8 @@ pub struct RowMetrics {
 
 pub struct EditorState {
     pub cursor: Cursor,
+    /// Additional carets/selections for multi-cursor editing.
+    pub(crate) extra_cursors: Vec<Cursor>,
     /// Column the caret keeps when moving vertically.
     goal_col: Option<usize>,
     scroll_y: f32,
@@ -113,6 +115,7 @@ impl Default for EditorState {
     fn default() -> Self {
         Self {
             cursor: Cursor::collapsed(0),
+            extra_cursors: Vec::new(),
             goal_col: None,
             scroll_y: 0.0,
             scroll_target_y: 0.0,
@@ -138,6 +141,18 @@ impl Default for EditorState {
 impl EditorState {
     pub(crate) fn cursor_head(&self) -> usize {
         self.cursor.head
+    }
+
+    pub(crate) fn cursor_count(&self) -> usize {
+        1 + self.extra_cursors.len()
+    }
+
+    fn clear_extra_cursors(&mut self) {
+        if !self.extra_cursors.is_empty() {
+            self.extra_cursors.clear();
+            self.galleys.clear();
+            self.reveal_cursor = true;
+        }
     }
 
     #[cfg(test)]
@@ -423,6 +438,7 @@ pub fn show(
         } else {
             buffer.char_of(visual_row, column)
         };
+        state.extra_cursors.clear();
         state.cursor = Cursor::collapsed(target);
         state.goal_col = None;
         state.dragging = true;
@@ -901,6 +917,10 @@ fn insert_typed(
     edits: &mut EditLog,
     spans: &mut Option<Arc<Vec<Span>>>,
 ) {
+    if !state.extra_cursors.is_empty() {
+        insert_text(state, buffer, text, edits, spans);
+        return;
+    }
     let chars: Vec<char> = text.chars().collect();
     if chars.len() == 1 {
         let ch = chars[0];
@@ -954,6 +974,102 @@ fn insert_typed(
     insert_text(state, buffer, text, edits, spans);
 }
 
+fn unique_cursor_ranges(state: &EditorState) -> Vec<(usize, usize)> {
+    let mut ranges: Vec<(usize, usize)> = std::iter::once(state.cursor)
+        .chain(state.extra_cursors.iter().copied())
+        .map(|cursor| cursor.range())
+        .collect();
+    ranges.sort_unstable();
+    let mut unique: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        if unique.last().is_some_and(|(_, end)| range.0 < *end) {
+            continue;
+        }
+        unique.push(range);
+    }
+    unique
+}
+
+fn set_collapsed_cursors(state: &mut EditorState, mut positions: Vec<usize>) {
+    positions.sort_unstable();
+    positions.dedup();
+    if positions.is_empty() {
+        return;
+    }
+    state.cursor = Cursor::collapsed(positions[0]);
+    state.extra_cursors = positions[1..]
+        .iter()
+        .map(|position| Cursor::collapsed(*position))
+        .collect();
+    state.goal_col = None;
+    state.galleys.clear();
+    state.reveal_cursor = true;
+}
+
+fn edit_all_cursors(
+    state: &mut EditorState,
+    buffer: &mut Buffer,
+    text: &str,
+    edits: &mut EditLog,
+    spans: &mut Option<Arc<Vec<Span>>>,
+) {
+    let ranges = unique_cursor_ranges(state);
+    let inserted = text.chars().count();
+    let mut delta = 0isize;
+    let mut positions = Vec::with_capacity(ranges.len());
+    for (start, end) in &ranges {
+        positions.push((*start as isize + delta) as usize + inserted);
+        delta += inserted as isize - (*end - *start) as isize;
+    }
+    for (start, end) in ranges.iter().rev() {
+        apply_edit_record(buffer, *start, end - start, text, edits, spans);
+    }
+    set_collapsed_cursors(state, positions);
+}
+
+fn delete_all_cursors(
+    state: &mut EditorState,
+    buffer: &mut Buffer,
+    backspace: bool,
+    edits: &mut EditLog,
+    spans: &mut Option<Arc<Vec<Span>>>,
+) {
+    let len = buffer.len_chars();
+    let mut ranges: Vec<(usize, usize)> = std::iter::once(state.cursor)
+        .chain(state.extra_cursors.iter().copied())
+        .filter_map(|cursor| {
+            let (a, b) = cursor.range();
+            if b > a {
+                Some((a, b))
+            } else if backspace && b > 0 {
+                Some((b - 1, b))
+            } else if !backspace && b < len {
+                Some((b, b + 1))
+            } else {
+                None
+            }
+        })
+        .collect();
+    ranges.sort_unstable();
+    let mut unique: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        if unique.last().is_some_and(|(_, end)| range.0 < *end) {
+            continue;
+        }
+        unique.push(range);
+    }
+    let mut delta = 0isize;
+    let mut positions = Vec::with_capacity(unique.len());
+    for (start, end) in &unique {
+        positions.push((*start as isize + delta).max(0) as usize);
+        delta -= (*end - *start) as isize;
+    }
+    for (start, end) in unique.iter().rev() {
+        apply_edit_record(buffer, *start, end - start, "", edits, spans);
+    }
+    set_collapsed_cursors(state, positions);
+}
+
 fn insert_text(
     state: &mut EditorState,
     buffer: &mut Buffer,
@@ -961,6 +1077,10 @@ fn insert_text(
     edits: &mut EditLog,
     spans: &mut Option<Arc<Vec<Span>>>,
 ) {
+    if !state.extra_cursors.is_empty() {
+        edit_all_cursors(state, buffer, text, edits, spans);
+        return;
+    }
     let (a, b) = state.cursor.range();
     let _new_group = buffer.edit(a, b, text);
     let inserted = text.chars().count();
@@ -1276,6 +1396,59 @@ fn after_undo(state: &mut EditorState, buffer: &Buffer) {
 
 // ---- keyboard ------------------------------------------------------------------
 
+fn select_next_occurrence(state: &mut EditorState, buffer: &Buffer) {
+    let (a, b) = state.cursor.range();
+    if a == b {
+        let mut start = a;
+        while start > 0 && buffer.char_at(start - 1).is_some_and(buffer::is_word_char) {
+            start -= 1;
+        }
+        let mut end = a;
+        while end < buffer.len_chars() && buffer.char_at(end).is_some_and(buffer::is_word_char) {
+            end += 1;
+        }
+        if end > start {
+            state.cursor = Cursor {
+                anchor: start,
+                head: end,
+            };
+            state.reveal_cursor = true;
+        }
+        return;
+    }
+
+    let needle = buffer.slice(a, b);
+    if needle.is_empty() {
+        return;
+    }
+    let mut after = b;
+    for cursor in &state.extra_cursors {
+        after = after.max(cursor.range().1);
+    }
+    let tail = buffer.slice(after, buffer.len_chars());
+    let Some(byte) = tail.find(&needle) else {
+        return;
+    };
+    let start = after + tail[..byte].chars().count();
+    let end = start + needle.chars().count();
+    if state
+        .extra_cursors
+        .iter()
+        .any(|cursor| cursor.range() == (start, end))
+    {
+        return;
+    }
+    let previous = state.cursor;
+    state.cursor = Cursor {
+        anchor: start,
+        head: end,
+    };
+    state.extra_cursors.push(previous);
+    state.extra_cursors.sort_by_key(|cursor| cursor.range().0);
+    state.galleys.clear();
+    state.reveal_cursor = true;
+}
+
 fn handle_key(
     state: &mut EditorState,
     buffer: &mut Buffer,
@@ -1287,6 +1460,28 @@ fn handle_key(
     spans: &mut Option<Arc<Vec<Span>>>,
 ) {
     let len = buffer.len_chars();
+
+    if key == Key::Escape && !state.extra_cursors.is_empty() {
+        state.clear_extra_cursors();
+        return;
+    }
+    if !state.extra_cursors.is_empty()
+        && (matches!(
+            key,
+            Key::ArrowLeft
+                | Key::ArrowRight
+                | Key::ArrowUp
+                | Key::ArrowDown
+                | Key::Home
+                | Key::End
+                | Key::PageUp
+                | Key::PageDown
+                | Key::Enter
+                | Key::Tab
+        ) || (mods.ctrl && matches!(key, Key::A | Key::Backspace | Key::Delete)))
+    {
+        state.clear_extra_cursors();
+    }
 
     let jump = |state: &mut EditorState, to: usize, select: bool| {
         if select {
@@ -1339,6 +1534,10 @@ fn handle_key(
             }
             Key::Slash => {
                 toggle_comment(state, buffer, edits, spans);
+                return;
+            }
+            Key::D => {
+                select_next_occurrence(state, buffer);
                 return;
             }
             Key::ArrowLeft => {
@@ -1400,6 +1599,11 @@ fn handle_key(
             insert_text(state, buffer, &text, edits, spans);
         }
         Key::Backspace => {
+            if !state.extra_cursors.is_empty() {
+                delete_all_cursors(state, buffer, true, edits, spans);
+                state.goal_col = None;
+                return;
+            }
             if state.cursor.is_selection() {
                 delete_selection(state, buffer, edits, spans);
             } else if state.cursor.head > 0 {
@@ -1436,6 +1640,11 @@ fn handle_key(
             state.goal_col = None;
         }
         Key::Delete => {
+            if !state.extra_cursors.is_empty() {
+                delete_all_cursors(state, buffer, false, edits, spans);
+                state.goal_col = None;
+                return;
+            }
             if state.cursor.is_selection() {
                 delete_selection(state, buffer, edits, spans);
             } else if state.cursor.head < len {
@@ -1778,10 +1987,38 @@ fn paint_selection(
     total_lines: usize,
     theme: &Theme,
 ) {
-    if !state.cursor.is_selection() {
-        return;
+    for cursor in std::iter::once(&state.cursor).chain(state.extra_cursors.iter()) {
+        if cursor.is_selection() {
+            let (a, b) = cursor.range();
+            paint_selection_range(
+                state,
+                buffer,
+                painter,
+                m,
+                rect,
+                gutter_w,
+                total_lines,
+                theme,
+                a,
+                b,
+            );
+        }
     }
-    let (a, b) = state.cursor.range();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_selection_range(
+    state: &EditorState,
+    buffer: &Buffer,
+    painter: &egui::Painter,
+    m: &Metrics,
+    rect: Rect,
+    gutter_w: f32,
+    total_lines: usize,
+    theme: &Theme,
+    a: usize,
+    b: usize,
+) {
     let (start_line, start_col) = buffer.line_col(a);
     let (end_line, end_col) = buffer.line_col(b);
     let t_left = text_left(rect, gutter_w);
@@ -1959,9 +2196,38 @@ fn paint_cursor(
     total_lines: usize,
     theme: &Theme,
 ) {
+    for head in std::iter::once(state.cursor.head)
+        .chain(state.extra_cursors.iter().map(|cursor| cursor.head))
+    {
+        paint_caret_at(
+            state,
+            buffer,
+            painter,
+            m,
+            rect,
+            gutter_w,
+            total_lines,
+            theme,
+            head,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_caret_at(
+    state: &EditorState,
+    buffer: &Buffer,
+    painter: &egui::Painter,
+    m: &Metrics,
+    rect: Rect,
+    gutter_w: f32,
+    total_lines: usize,
+    theme: &Theme,
+    head: usize,
+) {
     // Static caret: always visible, never blinks.
     if state.wrap_active {
-        let (visual, col) = visual_for_char(state, buffer, state.cursor.head);
+        let (visual, col) = visual_for_char(state, buffer, head);
         let x = text_left(rect, gutter_w) + col as f32 * m.char_width;
         let y = rect.top() + TOP_PAD + visual as f32 * m.row_height - state.scroll_y;
         if y < rect.top() - m.row_height || y > rect.bottom() {
@@ -1974,7 +2240,7 @@ fn paint_cursor(
         );
         return;
     }
-    let (line, col) = buffer.line_col(state.cursor.head);
+    let (line, col) = buffer.line_col(head);
     if line > total_lines - 1 {
         return;
     }

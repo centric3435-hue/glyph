@@ -8,6 +8,7 @@ mod check_worker;
 mod editor;
 mod highlight_worker;
 mod index_worker;
+mod ipc;
 mod project_worker;
 mod save_worker;
 mod terminal;
@@ -58,6 +59,10 @@ fn load_icon() -> Option<eframe::egui::IconData> {
 fn main() -> eframe::Result<()> {
     install_panic_log();
     let path = std::env::args().nth(1).map(PathBuf::from);
+    if ipc::send_to_existing(path.as_deref()) {
+        return Ok(());
+    }
+    let ipc_rx = ipc::start_server();
 
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_inner_size([1100.0, 750.0])
@@ -82,6 +87,10 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "glyph",
         native_options,
-        Box::new(|cc| Ok(Box::new(Glyph::new(cc, path)))),
+        Box::new(move |cc| {
+            let mut app = Glyph::new(cc, path);
+            app.set_ipc(ipc_rx);
+            Ok(Box::new(app))
+        }),
     )
 }

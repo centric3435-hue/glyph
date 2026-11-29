@@ -5,6 +5,7 @@
 //! Every bug reported in manual testing becomes a test here.
 
 use crate::app::Glyph;
+use crate::ipc::IpcMessage;
 use crate::terminal::TerminalState;
 use crate::theme::ThemeName;
 use egui_kittest::Harness;
@@ -1920,6 +1921,67 @@ fn check_current_file_shows_syntax_problems_on_demand() {
     key(&h, eframe::egui::Key::Escape, false, false);
     frames(&mut h, 2);
     assert!(!h.state().problems_open());
+}
+
+#[test]
+fn ipc_open_message_opens_the_file_in_the_running_window() {
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "ipc_open");
+    let dir = tempfile::Builder::new()
+        .prefix("glyphipc")
+        .tempdir()
+        .unwrap();
+    let path = dir.path().join("from_explorer.py");
+    std::fs::write(&path, "print('ipc')\n").unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.state_mut().set_ipc(Some(rx));
+    tx.send(IpcMessage::Open(Some(path.clone()))).unwrap();
+    frames(&mut h, 3);
+
+    assert_eq!(
+        h.state().current_path().unwrap(),
+        path.canonicalize().unwrap(),
+        "the IPC path opened in the existing app"
+    );
+}
+
+#[test]
+fn ctrl_d_selects_next_occurrence_and_types_at_all_carets() {
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "multi_cursor");
+    let dir = tempfile::Builder::new()
+        .prefix("glyphmulti")
+        .tempdir()
+        .unwrap();
+    let path = dir.path().join("multi.py");
+    std::fs::write(&path, "foo = 1\nbar = 2\nfoo = 3\n").unwrap();
+    h.state_mut().open_file_for_test(path);
+    settle(&mut h, 150);
+    click(&mut h, 0, 1); // inside the first foo
+    frames(&mut h, 2);
+
+    key(&h, eframe::egui::Key::D, true, false);
+    frames(&mut h, 2);
+    assert_eq!(h.state().cursor_count(), 1, "first Ctrl+D selects the word");
+
+    key(&h, eframe::egui::Key::D, true, false);
+    frames(&mut h, 2);
+    assert_eq!(h.state().cursor_count(), 2, "second occurrence added");
+
+    type_text(&h, "baz");
+    frames(&mut h, 2);
+    assert_eq!(h.state().line_content(0), "baz = 1");
+    assert_eq!(h.state().line_content(2), "baz = 3");
+    save_png(&mut h, "multi_cursor");
+
+    key(&h, eframe::egui::Key::Backspace, false, false);
+    frames(&mut h, 2);
+    assert_eq!(h.state().line_content(0), "ba = 1");
+    assert_eq!(h.state().line_content(2), "ba = 3");
+
+    key(&h, eframe::egui::Key::Escape, false, false);
+    frames(&mut h, 2);
+    assert_eq!(h.state().cursor_count(), 1, "Esc collapses to one caret");
 }
 
 #[test]

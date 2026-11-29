@@ -42,7 +42,28 @@ foreach ($dir in $desktop, $startMenu) {
     $lnk.Save()
 }
 
+# --- Explorer integration ------------------------------------------------------
+# Per-user only, no admin. This adds "Open with glyph" to the file context
+# menu and registers glyph in the standard Open With list. It deliberately
+# does not steal default file associations.
+$exe = Join-Path $destDir "glyph.exe"
+$cmd = "`"$exe`" `"%1`""
+
+$appKey = "HKCU:\Software\Classes\Applications\glyph.exe"
+New-Item -Path "$appKey\shell\open\command" -Force | Out-Null
+Set-ItemProperty -Path $appKey -Name "FriendlyAppName" -Value "glyph"
+Set-Item -Path "$appKey\shell\open\command" -Value $cmd
+New-Item -Path "$appKey\DefaultIcon" -Force | Out-Null
+Set-Item -Path "$appKey\DefaultIcon" -Value "$icoPath,0"
+
+$menuKey = "HKCU:\Software\Classes\*\shell\OpenWithGlyph"
+New-Item -Path "$menuKey\command" -Force | Out-Null
+Set-Item -Path $menuKey -Value "Open with glyph"
+Set-ItemProperty -Path $menuKey -Name "Icon" -Value "$icoPath,0"
+Set-Item -Path "$menuKey\command" -Value $cmd
+
 Write-Host "Installed:"
 Write-Host "  $destDir\glyph.exe"
 Write-Host "  Desktop\glyph.lnk"
 Write-Host "  Start Menu\glyph.lnk"
+Write-Host "  Explorer: Open with glyph"
