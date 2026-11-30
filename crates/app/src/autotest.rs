@@ -2032,6 +2032,55 @@ fn markdown_wraps_by_default_and_can_toggle_off() {
 }
 
 #[test]
+fn lsp_command_explains_unsupported_files_without_starting_a_server() {
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "lsp_unsupported");
+    let dir = tempfile::Builder::new()
+        .prefix("glyphlspunsupported")
+        .tempdir()
+        .unwrap();
+    let path = dir.path().join("notes.md");
+    std::fs::write(&path, "# Notes\n\nSome prose.\n").unwrap();
+    h.state_mut().open_file_for_test(path);
+    settle(&mut h, 150);
+    frames(&mut h, 2);
+
+    key(&h, eframe::egui::Key::F12, false, false);
+    frames(&mut h, 3);
+    assert!(h.state().lsp_overlay_open());
+    assert!(
+        h.state()
+            .lsp_overlay_note()
+            .is_some_and(|note| note.contains("No language server configured")),
+        "unsupported files get a quiet explanation, not a process"
+    );
+    save_png(&mut h, "lsp_unsupported");
+
+    key(&h, eframe::egui::Key::Escape, false, false);
+    frames(&mut h, 2);
+    assert!(!h.state().lsp_overlay_open());
+}
+
+#[test]
+fn lsp_completion_enter_inserts_the_selected_item() {
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "lsp_completion");
+    h.state_mut()
+        .set_lsp_completion_for_test(&[("greet", "greet"), ("print", "print")]);
+    frames(&mut h, 3);
+    assert!(h.state().lsp_overlay_open());
+    save_png(&mut h, "lsp_completion");
+
+    key(&h, eframe::egui::Key::Enter, false, false);
+    frames(&mut h, 3);
+    assert!(!h.state().lsp_overlay_open(), "accepting closes the list");
+    assert!(
+        h.state().buffer_text().starts_with("greet"),
+        "the selected completion was inserted at the caret"
+    );
+}
+
+#[test]
 fn page_down_moves_by_visual_rows_in_wrapped_prose() {
     let sample = sample_py();
     let mut h = harness_with(&sample, "wrapped_paging");

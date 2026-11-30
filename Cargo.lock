@@ -1643,6 +1643,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "trash",
+ "url",
  "vt100",
  "windows-sys 0.61.2",
 ]

@@ -9,6 +9,7 @@ mod editor;
 mod highlight_worker;
 mod index_worker;
 mod ipc;
+mod lsp;
 mod project_worker;
 mod save_worker;
 mod terminal;

@@ -5,6 +5,9 @@ use crate::editor::{self, EditorState, FindMarker};
 use crate::highlight_worker::HighlightHandle;
 use crate::index_worker::{IndexEvent, IndexWorker};
 use crate::ipc::IpcMessage;
+use crate::lsp::{
+    self, Language, LspEvent, LspLocation, LspManager, LspResult, RequestContext, RequestKind,
+};
 use crate::project_worker::ProjectWorker;
 use crate::save_worker::SaveHandle;
 use crate::terminal::TerminalState;
@@ -37,6 +40,9 @@ const WORKSPACE_HISTORY: usize = 12;
 const WS_SEARCH_MAX_MATCHES: usize = 200;
 const WS_SEARCH_MAX_FILE: u64 = 2 * 1024 * 1024;
 const WS_SEARCH_DEBOUNCE: Duration = Duration::from_millis(200);
+const LSP_TIMEOUT: Duration = Duration::from_secs(30);
+const LSP_IDLE: Duration = Duration::from_secs(10 * 60);
+const LSP_MAX_CHARS: usize = 1_000_000;
 const OVERLAY_ANIM: f32 = 0.12; // seconds; soft fade + slide
 /// How often the all-drive Ctrl+O cache may be rebuilt in the background.
 /// The cached results stay visible during a refresh.
@@ -155,6 +161,40 @@ struct ProblemsState {
     selected: usize,
     tool: Option<String>,
     note: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LspMode {
+    #[default]
+    Hover,
+    Definition,
+    References,
+    Completion,
+}
+
+#[derive(Clone)]
+struct LspListItem {
+    label: String,
+    detail: Option<String>,
+    location: Option<LspLocation>,
+    insert: Option<String>,
+}
+
+#[derive(Default)]
+struct LspUiState {
+    open: bool,
+    mode: LspMode,
+    loading: bool,
+    note: Option<String>,
+    hover: Option<String>,
+    items: Vec<LspListItem>,
+    selected: usize,
+    query: String,
+    request_id: Option<i64>,
+    context: Option<RequestContext>,
+    started: Option<Instant>,
+    focus: bool,
+    scroll_to_selected: bool,
 }
 
 /// All find/replace/goto/workspace-search overlays. At most one is open;
@@ -424,6 +464,26 @@ fn command_list() -> &'static [CommandDef] {
                 label: "Check current file",
                 shortcut: "Ctrl+Shift+E",
                 run: |glyph, _ctx| glyph.check_current_file(),
+            },
+            CommandDef {
+                label: "Go to definition",
+                shortcut: "F12",
+                run: |glyph, _ctx| glyph.start_lsp_request(RequestKind::Definition),
+            },
+            CommandDef {
+                label: "Find references",
+                shortcut: "Shift+F12",
+                run: |glyph, _ctx| glyph.start_lsp_request(RequestKind::References),
+            },
+            CommandDef {
+                label: "Hover information",
+                shortcut: "Ctrl+K",
+                run: |glyph, _ctx| glyph.start_lsp_request(RequestKind::Hover),
+            },
+            CommandDef {
+                label: "Complete at caret",
+                shortcut: "Ctrl+Space",
+                run: |glyph, _ctx| glyph.start_lsp_request(RequestKind::Completion),
             },
             CommandDef {
                 label: "Toggle word wrap",
@@ -1060,6 +1120,8 @@ pub struct Glyph {
     check_seq: u64,
     check_commands: HashMap<String, Vec<String>>,
     problems: ProblemsState,
+    lsp: LspManager,
+    lsp_ui: LspUiState,
     terminal: Option<TerminalState>,
     terminal_open: bool,
     terminal_focus: bool,
@@ -1156,6 +1218,8 @@ impl Glyph {
             check_seq: 0,
             check_commands: settings.check_commands.clone(),
             problems: ProblemsState::default(),
+            lsp: LspManager::new(),
+            lsp_ui: LspUiState::default(),
             terminal: None,
             terminal_open: false,
             terminal_focus: false,
@@ -1302,6 +1366,7 @@ impl Glyph {
             || self.save_as.open
             || self.file_op.open
             || self.problems.open
+            || self.lsp_ui.open
             || self.search.any_open()
     }
 
@@ -3856,6 +3921,559 @@ impl Glyph {
         }
     }
 
+    fn lsp_mode(kind: RequestKind) -> LspMode {
+        match kind {
+            RequestKind::Definition => LspMode::Definition,
+            RequestKind::References => LspMode::References,
+            RequestKind::Hover => LspMode::Hover,
+            RequestKind::Completion => LspMode::Completion,
+        }
+    }
+
+    fn lsp_title(&self) -> &'static str {
+        match self.lsp_ui.mode {
+            LspMode::Hover => "Hover",
+            LspMode::Definition => "Definitions",
+            LspMode::References => "References",
+            LspMode::Completion => "Completions",
+        }
+    }
+
+    fn close_lsp(&mut self) {
+        if self.lsp_ui.open {
+            self.lsp_ui = LspUiState::default();
+        }
+    }
+
+    fn start_lsp_request(&mut self, kind: RequestKind) {
+        self.close_problems();
+        self.finder.open = false;
+        self.palette.open = false;
+        self.save_as.open = false;
+        self.file_op.open = false;
+        self.search.close_all();
+        let mode = Self::lsp_mode(kind);
+        let Some(path) = self.buffer.path().map(Path::to_path_buf) else {
+            self.lsp_ui = LspUiState {
+                open: true,
+                mode,
+                note: Some("Save the file first — language servers need a real path".into()),
+                ..Default::default()
+            };
+            return;
+        };
+        let Some(language) = Language::for_path(&path) else {
+            let extension = path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .unwrap_or("this file");
+            self.lsp_ui = LspUiState {
+                open: true,
+                mode,
+                note: Some(format!("No language server configured for .{extension}")),
+                ..Default::default()
+            };
+            return;
+        };
+        if self.buffer.len_chars() > LSP_MAX_CHARS {
+            self.lsp_ui = LspUiState {
+                open: true,
+                mode,
+                note: Some("File is too large for on-demand language help".into()),
+                ..Default::default()
+            };
+            return;
+        }
+        let root = self
+            .workspace_root
+            .as_ref()
+            .filter(|root| path.starts_with(root))
+            .cloned()
+            .or_else(|| path.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| PathBuf::from("."));
+        let text = self.buffer.text();
+        let range = self.editor.cursor.range();
+        let position = lsp::position_for(&self.buffer, self.editor.cursor_head());
+        let context = RequestContext {
+            path: path.clone(),
+            range,
+            position,
+        };
+        self.lsp_ui = LspUiState {
+            open: true,
+            mode,
+            loading: true,
+            context: Some(context),
+            started: Some(Instant::now()),
+            focus: true,
+            ..Default::default()
+        };
+        match self
+            .lsp
+            .request(language, &root, &path, &text, range, position, kind)
+        {
+            Ok(id) => self.lsp_ui.request_id = Some(id),
+            Err(error) => {
+                self.lsp_ui.loading = false;
+                self.lsp_ui.note = Some(error);
+            }
+        }
+    }
+
+    fn poll_lsp(&mut self) {
+        for event in self.lsp.poll() {
+            match event {
+                LspEvent::Result {
+                    id,
+                    kind,
+                    context,
+                    result,
+                } => {
+                    if self.lsp_ui.open && self.lsp_ui.request_id == Some(id) {
+                        self.apply_lsp_result(kind, context, result);
+                    }
+                }
+                LspEvent::Error { id, message } => {
+                    if self.lsp_ui.open && (id.is_none() || self.lsp_ui.request_id == id) {
+                        self.lsp_ui.loading = false;
+                        self.lsp_ui.note = Some(message);
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_lsp_result(&mut self, kind: RequestKind, context: RequestContext, result: LspResult) {
+        self.lsp_ui.context = Some(context);
+        self.lsp_ui.loading = false;
+        self.lsp_ui.note = None;
+        match result {
+            LspResult::Locations(locations) => {
+                if kind == RequestKind::Definition && locations.len() == 1 {
+                    let location = locations[0].clone();
+                    self.close_lsp();
+                    self.open_lsp_location(&location);
+                    return;
+                }
+                if locations.is_empty() {
+                    self.lsp_ui.note = Some(match kind {
+                        RequestKind::Definition => "No definition found".into(),
+                        _ => "No references found".into(),
+                    });
+                    return;
+                }
+                self.lsp_ui.items = locations
+                    .into_iter()
+                    .map(|location| LspListItem {
+                        label: lsp_location_label(&location),
+                        detail: Some(location.path.display().to_string()),
+                        location: Some(location),
+                        insert: None,
+                    })
+                    .collect();
+                self.lsp_ui.selected = 0;
+            }
+            LspResult::Hover(text) => {
+                self.lsp_ui.hover = text;
+                if self.lsp_ui.hover.is_none() {
+                    self.lsp_ui.note = Some("No hover information".into());
+                }
+            }
+            LspResult::Completions(items) => {
+                if items.is_empty() {
+                    self.lsp_ui.note = Some("No completions".into());
+                    return;
+                }
+                self.lsp_ui.items = items
+                    .into_iter()
+                    .map(|item| LspListItem {
+                        label: item.label,
+                        detail: item.detail,
+                        location: None,
+                        insert: Some(item.insert),
+                    })
+                    .collect();
+                self.lsp_ui.selected = 0;
+            }
+            LspResult::Error(message) => self.lsp_ui.note = Some(message),
+        }
+    }
+
+    fn open_lsp_location(&mut self, location: &LspLocation) {
+        let path = location.path.clone();
+        if self.buffer.path() != Some(path.as_path()) {
+            let in_workspace = self
+                .workspace_root
+                .as_ref()
+                .is_some_and(|root| path.starts_with(root));
+            if in_workspace {
+                self.open_file(path.clone());
+            } else {
+                self.open_global_file(path.clone());
+            }
+            if self.buffer.path() != Some(path.as_path()) {
+                return;
+            }
+        }
+        let index = lsp::char_for(&self.buffer, location.start);
+        self.editor.clear_extra_cursors();
+        self.editor.goto_char(index);
+        self.close_problems();
+    }
+
+    fn visible_lsp_items(&self) -> Vec<usize> {
+        lsp_visible_indices(&self.lsp_ui.items, &self.lsp_ui.query)
+    }
+
+    fn activate_lsp_item(&mut self) {
+        let visible = self.visible_lsp_items();
+        let Some(index) = visible.get(self.lsp_ui.selected).copied() else {
+            return;
+        };
+        let Some(item) = self.lsp_ui.items.get(index).cloned() else {
+            return;
+        };
+        if let Some(insert) = item.insert {
+            self.insert_lsp_completion(&insert);
+        } else if let Some(location) = item.location {
+            self.close_lsp();
+            self.open_lsp_location(&location);
+        }
+    }
+
+    fn insert_lsp_completion(&mut self, insert: &str) {
+        let Some(context) = self.lsp_ui.context.clone() else {
+            self.close_lsp();
+            return;
+        };
+        if self.buffer.path() != Some(context.path.as_path()) {
+            self.close_lsp();
+            return;
+        }
+        let len = self.buffer.len_chars();
+        let start = context.range.0.min(len);
+        let end = context.range.1.min(len).max(start);
+        self.buffer.edit(start, end, insert);
+        self.save_seq += 1;
+        self.highlight.invalidate();
+        editor::clear_galleys(&mut self.editor);
+        self.editor.clear_extra_cursors();
+        self.editor.goto_char(start + insert.chars().count());
+        self.last_edit = Some(Instant::now());
+        self.dirty_at = Some(Instant::now());
+        self.find_cache = None;
+        if self.problems.open || self.problems.checking {
+            self.close_problems();
+        }
+        self.close_lsp();
+    }
+
+    fn update_lsp(&mut self, ui: &mut egui::Ui) {
+        if !self.lsp_ui.open {
+            return;
+        }
+        if self.finder.open
+            || self.palette.open
+            || self.save_as.open
+            || self.file_op.open
+            || self.problems.open
+            || self.search.any_open()
+        {
+            self.close_lsp();
+            return;
+        }
+        if self.lsp_ui.loading
+            && self
+                .lsp_ui
+                .started
+                .is_some_and(|started| started.elapsed() >= LSP_TIMEOUT)
+        {
+            self.lsp_ui.loading = false;
+            self.lsp_ui.note = Some("Language server did not respond".into());
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.close_lsp();
+            return;
+        }
+        if self.lsp_ui.mode == LspMode::Hover {
+            return;
+        }
+        let count = self.visible_lsp_items().len();
+        if count > 0 {
+            self.lsp_ui.selected = self.lsp_ui.selected.min(count - 1);
+            if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+                self.lsp_ui.selected = (self.lsp_ui.selected + 1) % count;
+                self.lsp_ui.scroll_to_selected = true;
+            }
+            if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+                self.lsp_ui.selected = (self.lsp_ui.selected + count - 1) % count;
+                self.lsp_ui.scroll_to_selected = true;
+            }
+            if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
+                || (self.lsp_ui.mode == LspMode::Completion
+                    && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab)))
+            {
+                self.activate_lsp_item();
+            }
+        }
+    }
+
+    #[allow(deprecated)]
+    fn show_lsp(&mut self, ctx: &egui::Context) {
+        if !self.lsp_ui.open {
+            return;
+        }
+        let theme = self.theme.clone();
+        let title = self.lsp_title();
+        if self.lsp_ui.mode == LspMode::Hover {
+            let text = self.lsp_ui.hover.clone();
+            let loading = self.lsp_ui.loading;
+            let note = self.lsp_ui.note.clone();
+            top_right_modal("glyph-lsp-hover", 1.0)
+                .backdrop_color(faded_backdrop(&theme, 90.0, 1.0))
+                .frame(theme.modal_frame())
+                .show(ctx, |ui| {
+                    ui.set_width(520.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(title).small().color(theme.muted));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new("language server")
+                                    .font(egui::FontId::monospace(11.0))
+                                    .color(theme.muted),
+                            );
+                        });
+                    });
+                    ui.add_space(6.0);
+                    if loading {
+                        ui.label(
+                            egui::RichText::new("Asking the language server…")
+                                .font(egui::FontId::monospace(13.0))
+                                .color(theme.muted),
+                        );
+                    } else if let Some(text) = &text {
+                        egui::ScrollArea::vertical()
+                            .max_height(360.0)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(text)
+                                            .font(egui::FontId::monospace(13.0))
+                                            .color(theme.fg),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                    } else if let Some(note) = &note {
+                        ui.label(
+                            egui::RichText::new(note)
+                                .font(egui::FontId::monospace(13.0))
+                                .color(theme.muted),
+                        );
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        key_hint(ui, &theme, "esc", "close");
+                    });
+                });
+            return;
+        }
+
+        let items = self.lsp_ui.items.clone();
+        let mut query = self.lsp_ui.query.clone();
+        let mut selected = self.lsp_ui.selected;
+        let loading = self.lsp_ui.loading;
+        let note = self.lsp_ui.note.clone();
+        let mode = self.lsp_ui.mode;
+        let focus = self.lsp_ui.focus;
+        let mut scroll_to_selected = self.lsp_ui.scroll_to_selected;
+        self.lsp_ui.focus = false;
+        let visible = lsp_visible_indices(&items, &query);
+        let count = visible.len();
+        if count == 0 {
+            selected = 0;
+        } else {
+            selected = selected.min(count - 1);
+        }
+        let row_h = (theme.font_size * 1.6).max(30.0);
+        let accent_soft = row_accent(&theme);
+        let mut clicked = None;
+        let frame = theme.modal_frame();
+        let area = egui::Modal::default_area(egui::Id::new("glyph-lsp"))
+            .anchor(egui::Align2::CENTER_TOP, [0.0, 96.0]);
+        egui::Modal::new(egui::Id::new("glyph-lsp"))
+            .area(area)
+            .backdrop_color(faded_backdrop(&theme, 150.0, 1.0))
+            .frame(frame)
+            .show(ctx, |ui| {
+                let screen = ctx.content_rect();
+                ui.set_width(640.0_f32.min(screen.width() - 40.0));
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(title).small().color(theme.muted));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let status = if loading {
+                            "asking…".to_string()
+                        } else {
+                            format!("{count} result{}", if count == 1 { "" } else { "s" })
+                        };
+                        ui.label(
+                            egui::RichText::new(status)
+                                .font(egui::FontId::monospace(11.0))
+                                .color(theme.muted),
+                        );
+                    });
+                });
+                ui.add_space(6.0);
+
+                if mode == LspMode::Completion {
+                    let field_id = egui::Id::new("glyph-lsp-query");
+                    let focused = ui.memory(|m| m.has_focus(field_id));
+                    let field_stroke = if focused {
+                        egui::Stroke::new(1.0, theme.accent)
+                    } else {
+                        egui::Stroke::new(1.0, theme.hairline)
+                    };
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgba_unmultiplied(
+                            theme.hairline.r(),
+                            theme.hairline.g(),
+                            theme.hairline.b(),
+                            130,
+                        ))
+                        .stroke(field_stroke)
+                        .corner_radius(9)
+                        .inner_margin(egui::Margin::symmetric(14, 10))
+                        .show(ui, |ui| {
+                            let response = ui.add(
+                                TextEdit::singleline(&mut query)
+                                    .id(field_id)
+                                    .font(theme.font_id())
+                                    .hint_text("Filter completions…")
+                                    .frame(egui::Frame::NONE)
+                                    .margin(egui::Margin::ZERO)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            if focus || focused {
+                                response.request_focus();
+                            }
+                            if response.changed() {
+                                selected = 0;
+                                scroll_to_selected = true;
+                            }
+                        });
+                    ui.add_space(8.0);
+                }
+
+                if loading {
+                    ui.label(
+                        egui::RichText::new("Waiting for the language server…")
+                            .font(egui::FontId::monospace(13.0))
+                            .color(theme.muted),
+                    );
+                } else if count == 0 {
+                    let message = note.clone().unwrap_or_else(|| {
+                        if mode == LspMode::Completion {
+                            "No matching completions".to_string()
+                        } else {
+                            "No results".to_string()
+                        }
+                    });
+                    ui.label(
+                        egui::RichText::new(message)
+                            .font(egui::FontId::monospace(13.0))
+                            .color(theme.muted),
+                    );
+                } else {
+                    egui::ScrollArea::vertical()
+                        .max_height(10.0 * row_h)
+                        .show_rows(ui, row_h, count, |ui, range| {
+                            for visible_index in range {
+                                let index = visible[visible_index];
+                                let item = &items[index];
+                                let mut job = egui::text::LayoutJob::default();
+                                job.append(
+                                    &item.label,
+                                    0.0,
+                                    egui::text::TextFormat::simple(theme.font_id(), theme.fg),
+                                );
+                                if let Some(detail) = &item.detail {
+                                    if mode != LspMode::Completion {
+                                        job.append(
+                                            "   ",
+                                            0.0,
+                                            egui::text::TextFormat::simple(
+                                                egui::FontId::monospace(11.0),
+                                                theme.muted,
+                                            ),
+                                        );
+                                        job.append(
+                                            detail,
+                                            0.0,
+                                            egui::text::TextFormat::simple(
+                                                egui::FontId::monospace(11.0),
+                                                theme.muted,
+                                            ),
+                                        );
+                                    }
+                                }
+                                let tag = if mode == LspMode::Completion {
+                                    item.detail.as_deref()
+                                } else {
+                                    None
+                                };
+                                let response = finder_result_row(
+                                    ui,
+                                    job,
+                                    tag,
+                                    visible_index == selected,
+                                    row_h,
+                                    &theme,
+                                    accent_soft,
+                                );
+                                if response.clicked() {
+                                    clicked = Some(visible_index);
+                                }
+                                if visible_index == selected && scroll_to_selected {
+                                    response.scroll_to_me(Some(egui::Align::Center));
+                                }
+                            }
+                        });
+                }
+
+                if let Some(note) = &note {
+                    if !loading && count > 0 {
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(note)
+                                .font(egui::FontId::monospace(11.0))
+                                .color(theme.muted),
+                        );
+                    }
+                }
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if count > 0 && !loading {
+                        key_hint(ui, &theme, "↵", "open");
+                        key_hint(ui, &theme, "↑↓", "select");
+                        if mode == LspMode::Completion {
+                            key_hint(ui, &theme, "type", "filter");
+                        }
+                    }
+                    key_hint(ui, &theme, "esc", "close");
+                });
+            });
+        self.lsp_ui.query = query;
+        self.lsp_ui.selected = selected;
+        self.lsp_ui.scroll_to_selected = false;
+        if let Some(index) = clicked {
+            self.lsp_ui.selected = index;
+            self.activate_lsp_item();
+        }
+    }
+
     /// Ctrl+`: show or hide the terminal drawer; the shell process is kept
     /// alive while hidden.
     fn toggle_terminal(&mut self, ctx: &egui::Context) {
@@ -3869,6 +4487,7 @@ impl Glyph {
         self.finder.open = false;
         self.save_as.open = false;
         self.close_problems();
+        self.close_lsp();
         if self.terminal.as_ref().is_some_and(TerminalState::exited) {
             self.terminal = None;
         }
@@ -4439,6 +5058,45 @@ impl Glyph {
         self.editor.doc_pos_of(line, col)
     }
 
+    #[cfg(test)]
+    pub(crate) fn lsp_overlay_open(&self) -> bool {
+        self.lsp_ui.open
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lsp_overlay_note(&self) -> Option<String> {
+        self.lsp_ui.note.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_lsp_completion_for_test(&mut self, items: &[(&str, &str)]) {
+        let Some(path) = self.buffer.path().map(Path::to_path_buf) else {
+            return;
+        };
+        let range = self.editor.cursor.range();
+        let position = lsp::position_for(&self.buffer, self.editor.cursor_head());
+        self.lsp_ui = LspUiState {
+            open: true,
+            mode: LspMode::Completion,
+            context: Some(RequestContext {
+                path,
+                range,
+                position,
+            }),
+            items: items
+                .iter()
+                .map(|(label, insert)| LspListItem {
+                    label: (*label).to_string(),
+                    detail: None,
+                    location: None,
+                    insert: Some((*insert).to_string()),
+                })
+                .collect(),
+            focus: false,
+            ..Default::default()
+        };
+    }
+
     pub(crate) fn theme_name(&self) -> ThemeName {
         self.theme.name
     }
@@ -4589,6 +5247,7 @@ impl eframe::App for Glyph {
                 self.file_op.open = false;
                 self.search.close_all();
                 self.close_problems();
+                self.close_lsp();
                 self.terminal_focus = false;
                 if path.is_dir() {
                     self.set_workspace(path);
@@ -4668,6 +5327,25 @@ impl eframe::App for Glyph {
             if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::G)) {
                 self.finder.open = false;
                 self.search.open_goto();
+            }
+        }
+        // Language help is strictly on demand: no server starts until one of
+        // these commands is used. Shift+F12 must be checked before F12.
+        if !self.any_overlay_open() && !self.terminal_focus {
+            let shift_only = Modifiers {
+                shift: true,
+                ..Modifiers::NONE
+            };
+            if ui.input_mut(|i| i.consume_key(shift_only, Key::F12)) {
+                self.start_lsp_request(RequestKind::References);
+            } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F12)) {
+                self.start_lsp_request(RequestKind::Definition);
+            }
+            if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::K)) {
+                self.start_lsp_request(RequestKind::Hover);
+            }
+            if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Space)) {
+                self.start_lsp_request(RequestKind::Completion);
             }
         }
         // Ctrl+O is the workspace picker; Ctrl+P searches the project's files.
@@ -4834,9 +5512,12 @@ impl eframe::App for Glyph {
             self.problems.note = outcome.note;
             self.problems.selected = 0;
         }
+        self.poll_lsp();
+        self.lsp.shutdown_idle(LSP_IDLE);
 
         self.update_finder(ui);
         self.update_problems(ui);
+        self.update_lsp(ui);
         self.update_file_op(ui);
         self.update_save_as(ui);
 
@@ -4934,6 +5615,7 @@ impl eframe::App for Glyph {
         self.show_palette(ui.ctx());
         self.show_finder(ui.ctx());
         self.show_problems(ui.ctx());
+        self.show_lsp(ui.ctx());
         self.show_file_op(ui.ctx());
         self.show_save_as(ui.ctx());
         self.show_drop_overlay(ui.ctx());
@@ -4958,6 +5640,43 @@ impl eframe::App for Glyph {
                 });
         }
     }
+}
+
+fn lsp_location_label(location: &LspLocation) -> String {
+    let name = location
+        .path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| location.path.display().to_string());
+    format!(
+        "{name}:{}:{}",
+        location.start.line + 1,
+        location.start.character + 1
+    )
+}
+
+fn lsp_visible_indices(items: &[LspListItem], query: &str) -> Vec<usize> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return (0..items.len()).collect();
+    }
+    let mut visible: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| {
+            item.label.to_lowercase().contains(&query)
+                || item
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.to_lowercase().contains(&query))
+        })
+        .map(|(index, _)| index)
+        .collect();
+    visible.sort_by_key(|index| {
+        let label = items[*index].label.to_lowercase();
+        (!label.starts_with(&query), label.len(), *index)
+    });
+    visible
 }
 
 fn unix_now() -> u64 {

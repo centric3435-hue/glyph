@@ -154,7 +154,7 @@ impl EditorState {
         1 + self.extra_cursors.len()
     }
 
-    fn clear_extra_cursors(&mut self) {
+    pub(crate) fn clear_extra_cursors(&mut self) {
         if !self.extra_cursors.is_empty() {
             self.extra_cursors.clear();
             self.galleys.clear();
