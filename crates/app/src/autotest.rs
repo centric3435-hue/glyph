@@ -2032,6 +2032,53 @@ fn markdown_wraps_by_default_and_can_toggle_off() {
 }
 
 #[test]
+fn c_and_cpp_are_highlighted() {
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "c_highlight");
+    let dir = tempfile::Builder::new().prefix("glyphc").tempdir().unwrap();
+    let path = dir.path().join("main.c");
+    std::fs::write(
+        &path,
+        "#include <stdio.h>\nint main() {\n    // greet\n    printf(\"hi\");\n    return 0;\n}\n",
+    )
+    .unwrap();
+    h.state_mut().open_file_for_test(path);
+    settle(&mut h, 250);
+    let spans = h.state().spans().expect("C spans").to_vec();
+    for wanted in [
+        Style::Keyword,
+        Style::Str,
+        Style::Comment,
+        Style::Number,
+        Style::Type,
+    ] {
+        assert!(
+            spans.iter().any(|span| span.style == wanted),
+            "missing C style {wanted:?}: {spans:?}"
+        );
+    }
+    save_png(&mut h, "c_highlight");
+
+    let mut h = harness_with(&sample, "cpp_highlight");
+    let path = dir.path().join("main.cpp");
+    std::fs::write(
+        &path,
+        "#include <string>\nnamespace demo {\nclass Greeter {\npublic:\n    int run() { return 42; }\n};\n}\n",
+    )
+    .unwrap();
+    h.state_mut().open_file_for_test(path);
+    settle(&mut h, 250);
+    let spans = h.state().spans().expect("C++ spans").to_vec();
+    for wanted in [Style::Keyword, Style::Number, Style::Type] {
+        assert!(
+            spans.iter().any(|span| span.style == wanted),
+            "missing C++ style {wanted:?}: {spans:?}"
+        );
+    }
+    save_png(&mut h, "cpp_highlight");
+}
+
+#[test]
 fn html_tags_close_and_expand_without_void_or_self_closing_noise() {
     let sample = sample_py();
     let mut h = harness_with(&sample, "html_tags");

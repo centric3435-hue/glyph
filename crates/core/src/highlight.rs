@@ -2,6 +2,7 @@
 //! official upstream highlight query. Grammar-accurate, full-document,
 //! char-offset spans. The app runs this on a background thread.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 use tree_sitter_highlight::{HighlightConfiguration, HighlightEvent, Highlighter};
@@ -17,9 +18,11 @@ pub enum Lang {
     Html,
     Css,
     Java,
+    C,
+    Cpp,
 }
 
-pub const ALL_LANGS: [Lang; 9] = [
+pub const ALL_LANGS: [Lang; 11] = [
     Lang::Rust,
     Lang::Python,
     Lang::JavaScript,
@@ -29,6 +32,8 @@ pub const ALL_LANGS: [Lang; 9] = [
     Lang::Html,
     Lang::Css,
     Lang::Java,
+    Lang::C,
+    Lang::Cpp,
 ];
 
 /// The styles glyph colors. Everything else renders as normal text —
@@ -66,6 +71,10 @@ pub fn lang_for_path(path: &Path) -> Option<Lang> {
         "html" | "htm" => Some(Lang::Html),
         "css" => Some(Lang::Css),
         "java" => Some(Lang::Java),
+        "c" => Some(Lang::C),
+        // C++ is a practical superset for headers and keeps class/template
+        // headers colored correctly.
+        "h" | "hh" | "hpp" | "hxx" | "cc" | "cpp" | "cxx" | "ino" => Some(Lang::Cpp),
         _ => None,
     }
 }
@@ -81,20 +90,30 @@ pub(crate) fn language_of(lang: Lang) -> tree_sitter::Language {
         Lang::Html => tree_sitter_html::LANGUAGE.into(),
         Lang::Css => tree_sitter_css::LANGUAGE.into(),
         Lang::Java => tree_sitter_java::LANGUAGE.into(),
+        Lang::C => tree_sitter_c::LANGUAGE.into(),
+        Lang::Cpp => tree_sitter_cpp::LANGUAGE.into(),
     }
 }
 
 /// The official upstream highlight queries shipped with each grammar.
-fn query_of(lang: Lang) -> &'static str {
+fn query_of(lang: Lang) -> Cow<'static, str> {
     match lang {
-        Lang::Rust => tree_sitter_rust::HIGHLIGHTS_QUERY,
-        Lang::Python => tree_sitter_python::HIGHLIGHTS_QUERY,
-        Lang::JavaScript => tree_sitter_javascript::HIGHLIGHT_QUERY,
-        Lang::TypeScript | Lang::Tsx => tree_sitter_typescript::HIGHLIGHTS_QUERY,
-        Lang::Json => tree_sitter_json::HIGHLIGHTS_QUERY,
-        Lang::Html => tree_sitter_html::HIGHLIGHTS_QUERY,
-        Lang::Css => tree_sitter_css::HIGHLIGHTS_QUERY,
-        Lang::Java => tree_sitter_java::HIGHLIGHTS_QUERY,
+        Lang::Rust => Cow::Borrowed(tree_sitter_rust::HIGHLIGHTS_QUERY),
+        Lang::Python => Cow::Borrowed(tree_sitter_python::HIGHLIGHTS_QUERY),
+        Lang::JavaScript => Cow::Borrowed(tree_sitter_javascript::HIGHLIGHT_QUERY),
+        Lang::TypeScript | Lang::Tsx => Cow::Borrowed(tree_sitter_typescript::HIGHLIGHTS_QUERY),
+        Lang::Json => Cow::Borrowed(tree_sitter_json::HIGHLIGHTS_QUERY),
+        Lang::Html => Cow::Borrowed(tree_sitter_html::HIGHLIGHTS_QUERY),
+        Lang::Css => Cow::Borrowed(tree_sitter_css::HIGHLIGHTS_QUERY),
+        Lang::Java => Cow::Borrowed(tree_sitter_java::HIGHLIGHTS_QUERY),
+        Lang::C => Cow::Borrowed(tree_sitter_c::HIGHLIGHT_QUERY),
+        // The C++ query only adds C++-specific constructs; the C query gives
+        // it the shared keywords, strings, numbers and comments.
+        Lang::Cpp => Cow::Owned(format!(
+            "{}\n{}",
+            tree_sitter_c::HIGHLIGHT_QUERY,
+            tree_sitter_cpp::HIGHLIGHT_QUERY
+        )),
     }
 }
 
@@ -119,6 +138,9 @@ const RECOGNIZED: &[&str] = &[
     "label",
     "include",
     "annotation",
+    "delimiter",
+    "function.special",
+    "variable.builtin",
 ];
 
 fn style_of_capture(name: &str) -> Style {
@@ -159,10 +181,11 @@ impl HighlightEngine {
 
     fn config_for(&mut self, lang: Lang) -> Option<std::sync::Arc<HighlightConfiguration>> {
         if !self.configs.contains_key(&lang) {
+            let query = query_of(lang);
             let config = HighlightConfiguration::new(
                 language_of(lang),
                 format!("{lang:?}"),
-                query_of(lang),
+                &query,
                 "", // no injections: script/style blocks in HTML stay plain
                 "", // no locals
             )
@@ -304,6 +327,31 @@ mod tests {
     }
 
     #[test]
+    fn c_sample() {
+        let mut e = HighlightEngine::new();
+        let text = "#include <stdio.h>\n\nint main() {\n    // say hi\n    printf(\"hi\");\n    return 0;\n}\n";
+        let spans = e.highlight(Lang::C, text).expect("c highlights");
+        assert!(spans.iter().any(|span| span.style == Style::Keyword));
+        assert!(spans.iter().any(|span| span.style == Style::Str));
+        assert!(spans.iter().any(|span| span.style == Style::Comment));
+        assert!(spans.iter().any(|span| span.style == Style::Number));
+        assert!(spans.iter().any(|span| span.style == Style::Type));
+        assert!(spans.iter().any(|span| span.style == Style::Function));
+    }
+
+    #[test]
+    fn cpp_sample() {
+        let mut e = HighlightEngine::new();
+        let text = "#include <iostream>\nnamespace demo {\nclass Greeter {\npublic:\n    const char* name = \"hi\";\n    int run() { return 42; }\n};\n}\n";
+        let spans = e.highlight(Lang::Cpp, text).expect("cpp highlights");
+        assert!(spans.iter().any(|span| span.style == Style::Keyword));
+        assert!(spans.iter().any(|span| span.style == Style::Str));
+        assert!(spans.iter().any(|span| span.style == Style::Number));
+        assert!(spans.iter().any(|span| span.style == Style::Type));
+        assert!(spans.iter().any(|span| span.style == Style::Function));
+    }
+
+    #[test]
     fn html_tag_names_are_colored() {
         let mut e = HighlightEngine::new();
         let spans = e
@@ -322,5 +370,9 @@ mod tests {
         assert!(lang_for_path(Path::new("readme.md")).is_none());
         assert!(lang_for_path(Path::new("main.rs")).is_some());
         assert!(lang_for_path(Path::new("app.ts")).is_some());
+        assert_eq!(lang_for_path(Path::new("main.c")), Some(Lang::C));
+        assert_eq!(lang_for_path(Path::new("main.cpp")), Some(Lang::Cpp));
+        assert_eq!(lang_for_path(Path::new("main.hpp")), Some(Lang::Cpp));
+        assert_eq!(lang_for_path(Path::new("main.h")), Some(Lang::Cpp));
     }
 }
