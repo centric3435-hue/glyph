@@ -1,11 +1,11 @@
 # glyph — engineering handoff
 
-**Updated:** 2026-11-29  
+**Updated:** 2026-11-30  
 **Repo:** `C:\Users\lucas\dev\glyph`  
-**Code commit:** `81d722e`  
+**Code commit:** `eb1e819`  
 **Installed app:** `%LOCALAPPDATA%\Programs\glyph\glyph.exe`  
 **Status:** installed, running  
-**Tests:** 161 green (97 UI + 64 core), 6 ignored integration/benchmark tests
+**Tests:** 171 green (106 UI + 65 core), 7 ignored integration/benchmark tests
 
 ## Vision and constraints
 
@@ -74,7 +74,10 @@ Editor anomaly log: `%TEMP%\glyph-debug.log`.
 - Selection, mouse click/drag, keyboard navigation.
 - Auto-indent after `{`, `(`, `[`, `:`; 4-column Tab stops; Shift+Tab unindent.
 - Ctrl+Backspace/Delete word deletion.
-- Auto-close pairs `() [] {} "" '' \`\``; steps over closers; Backspace removes an empty pair.
+- Auto-close pairs `() [] {} "" '' \`\``; steps over closers; Backspace removes an empty pair. Can be disabled in Settings.
+- **Smart web tags**: typing `>` after a normal opening tag in HTML/XML/SVG/JSX/TSX inserts the matching closing tag and leaves the caret inside. Void tags (`img`, `meta`, `br`, …) and self-closing `/>` are skipped. Enter on `<tag>|</tag>` expands it into three indented lines. Can be disabled in Settings.
+- Double-click selects the word; triple-click selects the line.
+- Ctrl+F / Ctrl+H prefill the query from a single-line selection.
 - Ctrl+/ line comments (language-aware).
 - Alt+Up/Down moves lines/selection; Alt+Shift+Down duplicates.
 - **Word wrap**:
@@ -96,6 +99,18 @@ Editor anomaly log: `%TEMP%\glyph-debug.log`.
   - No Alt+click, add-caret-above/below, or multi-copy yet.
 - UTF-8 BOM / Unicode / emoji-safe painting; prior crash fixed.
 - One intentional panic guard logs to `%TEMP%\glyph-crash.log`.
+
+### Settings and keybindings
+
+- **Ctrl+Shift+,** opens the Settings overlay. (Ctrl+, was unreliable through Windows/winit, so the default moved to the shifted form.)
+- Sections:
+  - **Editor**: auto-close tags, auto-pair brackets/quotes, word wrap mode.
+  - **Appearance**: theme cycle, type size cycle, reveal `settings.json` in Explorer.
+  - **Keys**: every configurable shortcut, one row per action.
+- Keys are captured live: Enter on a row starts capture, the next safe combo is saved, Esc cancels, Backspace/Delete resets to default. Duplicate bindings and plain typing keys are rejected.
+- Preferences and keybindings persist in `%APPDATA%\glyph\settings.json`.
+- Advanced JSON-only fields remain: `project_roots`, `check_commands`, `terminal_shell`, `terminal_height`, `file_pilot`.
+- Keybindings are applied to the real shortcuts, not just displayed. The static shortcut hints in the command palette still show defaults.
 
 ### Finder and files
 
@@ -120,6 +135,15 @@ Editor anomaly log: `%TEMP%\glyph-debug.log`.
   - Keeps Ctrl+P fresh while idle; wakes UI.
 - Workspace/project/index refresh on picker open; deferred warmup by ~900ms.
 
+### External file changes
+
+- The open file’s size/mtime is tracked after open and after every save.
+- Checked on focus gain, every second while focused, and immediately before autosave/explicit save.
+- Clean buffer: silently reload from disk, preserving caret, and re-highlight.
+- Dirty buffer: never overwrite; a small top-right conflict panel offers **R reload** or **K / Esc keep mine**.
+- Autosave pauses while a conflict is open.
+- Switching files or quitting aborts if a dirty buffer cannot be saved, so conflicts cannot silently discard work.
+
 ### Terminal
 
 - Ctrl+T toggles bottom drawer; Ctrl+` alias.
@@ -128,6 +152,13 @@ Editor anomaly log: `%TEMP%\glyph-debug.log`.
 - Terminal height persisted.
 - “Open terminal here” in the current file’s folder.
 - Not yet: scrollback search, clickable links, shell picker/WSL, completion notifications.
+
+### On-demand problems
+
+- **Ctrl+Shift+E** toggles the Problems panel. It never runs on open or while typing and never paints underlines.
+- Sources: bundled tree-sitter syntax errors for every supported language, plus external checkers where configured (ruff/pyright, javac, cargo, or extension overrides).
+- Top-right list shows line:column + message. Enter jumps, F8/Shift+F8 cycles, Esc closes, editing closes it.
+- The shortcut is configurable with the other keybindings.
 
 ### On-demand language servers (v0)
 
@@ -181,6 +212,7 @@ Editor anomaly log: `%TEMP%\glyph-debug.log`.
 - Word wrap layout is capped; large files stay unwrapped.
 - Startup disk warmup deferred 900ms.
 - LSP costs nothing at startup. First `pylsp` use was ~20s cold / ~4s warm in the real test; the overlay stays responsive while it starts, and the server stops after 10 idle minutes.
+- Wrapped-prose rebuild measured ~4ms for 4,000 lines / 804k chars (8,000 visual rows), near the current 1MB cap. Acceptable, but below the cap the layout is still rebuilt on each edit; do not raise the cap without incremental wrapping.
 
 ## Key files
 
@@ -201,8 +233,9 @@ Editor anomaly log: `%TEMP%\glyph-debug.log`.
 
 - **Space teleport bug**: historical report of caret jumping to file start on Space. Regression test passes; not reproduced headlessly. Debug log shows many “jumps” that are intentional Home/End/Ctrl+A actions. Needs a real repro.
 - **Multi-cursor**: no Alt+click, Ctrl+Alt+Up/Down, multi-copy, per-caret auto-pair; navigation collapses carets by design.
-- **LSP**: definition/references/hover/completion only. No rename, code actions, signature help, workspace symbols, diagnostics or snippets. Completion uses the selection at request time, not the server's `textEdit.range`.
+- **LSP**: definition/references/hover/completion only. No rename, code actions, signature help, workspace symbols, diagnostics or snippets. Completion now honours the server’s `textEdit.range` and falls back to replacing the typed word prefix.
 - **LSP cold start**: `pylsp` can take ~20s on its very first cold run; warm runs are ~4s in the real integration test. TypeScript support is implemented but `typescript-language-server` is not installed on this machine.
+- **Settings**: advanced fields (`project_roots`, `check_commands`, `terminal_shell`, `file_pilot`) are still edited in JSON; the UI covers daily toggles, theme, type and keys. Command-palette shortcut hints are static defaults after rebinding.
 - **Single-instance IPC**: fixed port and `GLYPH1 <pid>` handshake. An old glyph version without the greeting is treated as “no instance”. Focus relies on the window title `glyph`; changing the title would break raise/restore.
 - **Open With** context menu is per-user and added by installer; no uninstaller/registry cleanup.
 - **Cold global scan** can be slow on a cold external drive; one-time.
@@ -216,8 +249,7 @@ Priority order:
 
 1. **LSP v1** — build on the on-demand v0.
    - Rename, code actions, signature help, workspace symbols.
-   - Use the server's `textEdit.range` for completions and support snippets optionally.
-   - Optional on-request diagnostics (e.g. Ctrl+Shift+E), still with no permanent gutter.
+   - Optional snippets and `additionalTextEdits` (imports) for completion.
    - Java/jdtls support and multi-root handling if needed.
    - Keep the same rules: lazy startup, no background indexing, 10-minute idle shutdown.
 
@@ -241,16 +273,15 @@ Priority order:
 
 6. **Multi-cursor v2**.
    - Alt+click, Ctrl+Alt+Up/Down, select all occurrences, multi-copy.
-   - Wrapped-page navigation correctness.
 
 7. **Performance**.
    - Incremental project/folder indexing; benchmark 125k-file finder latency.
    - Profile memory; keep startup under ~150ms.
-   - Large-file stress tests.
+   - Incremental wrap layout before raising the 1MB / 5k-line cap.
 
 8. **Polish / release**.
+   - Dynamic command-palette shortcut hints after rebinding.
    - Accessibility and IME review; high-DPI/multi-monitor.
-   - Configurable keybindings if it can stay out of the way.
    - CI remote, code signing, auto-update check, uninstaller.
 
 ## Testing expectations
@@ -268,16 +299,17 @@ Priority order:
   - `real_terminal_drawer_shows_a_prompt`
   - `real_drive_scan_benchmark`
   - `real_python_definition_and_hover` (needs `pylsp` or `pyright`)
+  - `wrap_layout_benchmark_4k_lines`
   - ruff checker integration test.
 
 ## Recent commits
 
 ```
+eb1e819 Polish daily editing: smart tags, settings and keybindings, on-demand problems, safe external reload, and completion ranges
 81d722e Add on-demand LSP definition, references, hover, and completion overlays
 aedc585 Make wrapped paging and find markers row-aware and harden single-instance restore
 5aab8ca Clear extra carets after undo/redo to keep cursor positions valid
 c0b92a1 Group multi-cursor edits into one undo step
 96e38f6 Add multi-cursor select-next and single-instance forwarding with Explorer Open With integration and CI
 f8dfd3d Add soft word wrap for prose with Alt+Z toggle, wrapped cursor/selection layout, and persisted wrap preference
-ed7b114 Add horizontal overflow scrolling with a thin scrollbar, Shift+wheel, resize refit, and hover-scoped wheel input
 ```
