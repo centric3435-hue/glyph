@@ -2,10 +2,10 @@
 
 **Updated:** 2026-11-30  
 **Repo:** `C:\Users\lucas\dev\glyph`  
-**Code commit:** `eb1e819`  
+**Code commit:** `9e479fc`  
 **Installed app:** `%LOCALAPPDATA%\Programs\glyph\glyph.exe`  
 **Status:** installed, running  
-**Tests:** 171 green (106 UI + 65 core), 7 ignored integration/benchmark tests
+**Tests:** 174 green (107 UI + 67 core), 7 ignored integration/benchmark tests
 
 ## Vision and constraints
 
@@ -71,6 +71,7 @@ Editor anomaly log: `%TEMP%\glyph-debug.log`.
 ### Editor
 
 - Custom viewport-only line painting, syntax highlighting via tree-sitter, undo/redo, find/replace, goto line, workspace search.
+- Syntax languages: Rust, Python, JavaScript, TypeScript/TSX, JSON, HTML, CSS, Java, **C and C++**. `.c` uses C; `.h`, `.cc`, `.cpp`, `.cxx`, `.hpp`, `.hh`, `.hxx`, `.ino` use the C++ grammar with the C base query. `Ctrl+Shift+E` syntax diagnostics work for C/C++ automatically.
 - Selection, mouse click/drag, keyboard navigation.
 - Auto-indent after `{`, `(`, `[`, `:`; 4-column Tab stops; Shift+Tab unindent.
 - Ctrl+Backspace/Delete word deletion.
@@ -235,6 +236,7 @@ Editor anomaly log: `%TEMP%\glyph-debug.log`.
 - **Multi-cursor**: no Alt+click, Ctrl+Alt+Up/Down, multi-copy, per-caret auto-pair; navigation collapses carets by design.
 - **LSP**: definition/references/hover/completion only. No rename, code actions, signature help, workspace symbols, diagnostics or snippets. Completion now honours the server’s `textEdit.range` and falls back to replacing the typed word prefix.
 - **LSP cold start**: `pylsp` can take ~20s on its very first cold run; warm runs are ~4s in the real integration test. TypeScript support is implemented but `typescript-language-server` is not installed on this machine.
+- **C/C++**: syntax highlighting and tree-sitter syntax problems work; there is no clangd LSP or external compiler diagnostics yet. `.C` is lowercased and treated as C (the user’s existing `main.C` is plain C).
 - **Settings**: advanced fields (`project_roots`, `check_commands`, `terminal_shell`, `file_pilot`) are still edited in JSON; the UI covers daily toggles, theme, type and keys. Command-palette shortcut hints are static defaults after rebinding.
 - **Single-instance IPC**: fixed port and `GLYPH1 <pid>` handshake. An old glyph version without the greeting is treated as “no instance”. Focus relies on the window title `glyph`; changing the title would break raise/restore.
 - **Open With** context menu is per-user and added by installer; no uninstaller/registry cleanup.
@@ -250,7 +252,7 @@ Priority order:
 1. **LSP v1** — build on the on-demand v0.
    - Rename, code actions, signature help, workspace symbols.
    - Optional snippets and `additionalTextEdits` (imports) for completion.
-   - Java/jdtls support and multi-root handling if needed.
+   - Java/jdtls and C/C++ clangd support; multi-root handling if needed.
    - Keep the same rules: lazy startup, no background indexing, 10-minute idle shutdown.
 
 2. **Minimal Git overlay**.
@@ -305,11 +307,11 @@ Priority order:
 ## Recent commits
 
 ```
+9e479fc Add C and C++ syntax highlighting and diagnostics
 eb1e819 Polish daily editing: smart tags, settings and keybindings, on-demand problems, safe external reload, and completion ranges
 81d722e Add on-demand LSP definition, references, hover, and completion overlays
 aedc585 Make wrapped paging and find markers row-aware and harden single-instance restore
 5aab8ca Clear extra carets after undo/redo to keep cursor positions valid
 c0b92a1 Group multi-cursor edits into one undo step
 96e38f6 Add multi-cursor select-next and single-instance forwarding with Explorer Open With integration and CI
-f8dfd3d Add soft word wrap for prose with Alt+Z toggle, wrapped cursor/selection layout, and persisted wrap preference
 ```
