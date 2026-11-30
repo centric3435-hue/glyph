@@ -2,10 +2,10 @@
 
 **Updated:** 2026-11-29  
 **Repo:** `C:\Users\lucas\dev\glyph`  
-**Code commit:** `aedc585`  
+**Code commit:** `81d722e`  
 **Installed app:** `%LOCALAPPDATA%\Programs\glyph\glyph.exe`  
 **Status:** installed, running  
-**Tests:** 153 green (89 UI + 64 core), 5 ignored integration/benchmark tests
+**Tests:** 161 green (97 UI + 64 core), 6 ignored integration/benchmark tests
 
 ## Vision and constraints
 
@@ -32,7 +32,9 @@ Non-negotiable principles:
 - Terminal: ConPTY via `portable-pty`, parsed with `vt100`.
 - File watching: `notify` with debounce.
 - Recycle Bin: `trash`.
+- File URIs for language servers: `url`.
 - Windows focus/restore: `windows-sys` (app target-only dependency).
+- Language servers are on-demand child processes over JSON-RPC (`crates/app/src/lsp.rs`).
 - `egui_kittest` is a dev-dependency only.
 
 ## Build, run, test
@@ -127,6 +129,31 @@ Editor anomaly log: `%TEMP%\glyph-debug.log`.
 - “Open terminal here” in the current file’s folder.
 - Not yet: scrollback search, clickable links, shell picker/WSL, completion notifications.
 
+### On-demand language servers (v0)
+
+- **Nothing runs until a command is used** — no LSP on open, typing or workspace scan.
+- Shortcuts:
+  - `F12` — go to definition. One result jumps straight there; multiple results open a quiet list.
+  - `Shift+F12` — references list.
+  - `Ctrl+K` — hover.
+  - `Ctrl+Space` — completion; type to filter, arrows select, Enter/Tab insert, Esc closes.
+- Servers are discovered lazily on `PATH`:
+  - Python: `pyright-langserver`, `basedpyright-langserver`, `pylsp`.
+  - TypeScript/JavaScript: `typescript-language-server --stdio`.
+  - Rust: `rust-analyzer`.
+- Protocol:
+  - JSON-RPC with `Content-Length` framing.
+  - UTF-16 LSP positions ↔ glyph char offsets.
+  - `file://` URI conversion including Windows verbatim paths.
+  - Initialize, `initialized`, full-text `didOpen`/`didChange` only when a request is sent.
+  - Server-initiated requests (`workspace/configuration`, `workspace/workspaceFolders`, capability registration, progress) are answered so servers don't block.
+- Diagnostics are deliberately ignored: no squiggles, no gutter, no automatic checks.
+- Limits: 1,000,000 chars per document, 500 completion items, 12,000 hover chars, 30s request timeout.
+- Servers stop after **10 minutes idle**; app quit kills the process tree (`taskkill /T` on Windows to catch npm `.cmd` shims).
+- Missing servers produce an overlay with the install command instead of failing silently.
+- Verified end-to-end with `pylsp`: definition jump, references, hover and completion insertion.
+- No rename, code actions, signature help, workspace symbols or snippets yet.
+
 ### OS integration
 
 - Single instance:
@@ -153,6 +180,7 @@ Editor anomaly log: `%TEMP%\glyph-debug.log`.
 - Finder is cached/virtualized; workspace scan off UI thread.
 - Word wrap layout is capped; large files stay unwrapped.
 - Startup disk warmup deferred 900ms.
+- LSP costs nothing at startup. First `pylsp` use was ~20s cold / ~4s warm in the real test; the overlay stays responsive while it starts, and the server stops after 10 idle minutes.
 
 ## Key files
 
@@ -161,6 +189,7 @@ Editor anomaly log: `%TEMP%\glyph-debug.log`.
 - `crates/app/src/theme.rs` — themes, fonts, modal frames.
 - `crates/app/src/terminal.rs` — ConPTY/vt100 terminal.
 - `crates/app/src/ipc.rs` — single-instance loopback forwarding.
+- `crates/app/src/lsp.rs` — lazy language-server manager, JSON-RPC transport, URI/UTF-16 conversion, result normalisation.
 - `crates/app/src/workspace_watcher.rs` — debounced filesystem watcher.
 - `crates/app/src/index_worker.rs`, `workspace_worker.rs`, `project_worker.rs` — indexing.
 - `crates/core/src/buffer.rs`, `workspace.rs`, `global_index.rs`, `diagnostics.rs`, `projects.rs`.
@@ -172,6 +201,8 @@ Editor anomaly log: `%TEMP%\glyph-debug.log`.
 
 - **Space teleport bug**: historical report of caret jumping to file start on Space. Regression test passes; not reproduced headlessly. Debug log shows many “jumps” that are intentional Home/End/Ctrl+A actions. Needs a real repro.
 - **Multi-cursor**: no Alt+click, Ctrl+Alt+Up/Down, multi-copy, per-caret auto-pair; navigation collapses carets by design.
+- **LSP**: definition/references/hover/completion only. No rename, code actions, signature help, workspace symbols, diagnostics or snippets. Completion uses the selection at request time, not the server's `textEdit.range`.
+- **LSP cold start**: `pylsp` can take ~20s on its very first cold run; warm runs are ~4s in the real integration test. TypeScript support is implemented but `typescript-language-server` is not installed on this machine.
 - **Single-instance IPC**: fixed port and `GLYPH1 <pid>` handshake. An old glyph version without the greeting is treated as “no instance”. Focus relies on the window title `glyph`; changing the title would break raise/restore.
 - **Open With** context menu is per-user and added by installer; no uninstaller/registry cleanup.
 - **Cold global scan** can be slow on a cold external drive; one-time.
@@ -183,12 +214,12 @@ Editor anomaly log: `%TEMP%\glyph-debug.log`.
 
 Priority order:
 
-1. **On-demand LSP** — biggest remaining feature.
-   - Lazy per-language server startup; no daemon when unused.
-   - `F12` definition, `Shift+F12` references, `K` hover, `Ctrl+Space` completion.
-   - Results in keyboard overlays; no squiggles/gutter/auto lint.
-   - Auto-detect pyright/pylsp, jdtls, rust-analyzer, typescript-language-server.
-   - Must never block UI; process lifecycle cleanup.
+1. **LSP v1** — build on the on-demand v0.
+   - Rename, code actions, signature help, workspace symbols.
+   - Use the server's `textEdit.range` for completions and support snippets optionally.
+   - Optional on-request diagnostics (e.g. Ctrl+Shift+E), still with no permanent gutter.
+   - Java/jdtls support and multi-root handling if needed.
+   - Keep the same rules: lazy startup, no background indexing, 10-minute idle shutdown.
 
 2. **Minimal Git overlay**.
    - Shell out to `git` rather than libgit dependency.
@@ -236,16 +267,17 @@ Priority order:
   - `powershell_prompt_shows_only_the_folder_name`
   - `real_terminal_drawer_shows_a_prompt`
   - `real_drive_scan_benchmark`
+  - `real_python_definition_and_hover` (needs `pylsp` or `pyright`)
   - ruff checker integration test.
 
 ## Recent commits
 
 ```
+81d722e Add on-demand LSP definition, references, hover, and completion overlays
 aedc585 Make wrapped paging and find markers row-aware and harden single-instance restore
 5aab8ca Clear extra carets after undo/redo to keep cursor positions valid
 c0b92a1 Group multi-cursor edits into one undo step
 96e38f6 Add multi-cursor select-next and single-instance forwarding with Explorer Open With integration and CI
 f8dfd3d Add soft word wrap for prose with Alt+Z toggle, wrapped cursor/selection layout, and persisted wrap preference
 ed7b114 Add horizontal overflow scrolling with a thin scrollbar, Shift+wheel, resize refit, and hover-scoped wheel input
-20ff524 Add OS-backed edge/corner resizing, defer startup warmup, switch to Glow for lower memory and smoother startup
 ```
