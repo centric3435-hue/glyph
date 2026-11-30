@@ -97,6 +97,8 @@ pub struct CompletionItem {
     pub label: String,
     pub detail: Option<String>,
     pub insert: String,
+    /// Preferred replacement range from the server's `textEdit`.
+    pub edit_range: Option<(LspPosition, LspPosition)>,
 }
 
 #[derive(Clone, Debug)]
@@ -832,17 +834,28 @@ fn normalize_completions(value: &Value) -> Vec<CompletionItem> {
                 .and_then(Value::as_str)
                 .filter(|detail| !detail.is_empty())
                 .map(str::to_string);
-            let insert = item
-                .get("textEdit")
+            let text_edit = item.get("textEdit");
+            let insert = text_edit
                 .and_then(|edit| edit.get("newText"))
                 .or_else(|| item.get("insertText"))
                 .and_then(Value::as_str)
                 .unwrap_or(&label)
                 .to_string();
+            let edit_range = text_edit.and_then(|edit| {
+                edit.get("range")
+                    .or_else(|| edit.get("replace"))
+                    .and_then(|range| {
+                        Some((
+                            range_position(range, "start")?,
+                            range_position(range, "end")?,
+                        ))
+                    })
+            });
             Some(CompletionItem {
                 label,
                 detail,
                 insert,
+                edit_range,
             })
         })
         .collect()
@@ -1038,7 +1051,13 @@ mod tests {
                 "items": [{
                     "label": "greet",
                     "detail": "function",
-                    "textEdit": { "newText": "greet" }
+                    "textEdit": {
+                        "newText": "greet",
+                        "range": {
+                            "start": { "line": 2, "character": 4 },
+                            "end": { "line": 2, "character": 7 }
+                        }
+                    }
                 }]
             }
         });
@@ -1046,6 +1065,19 @@ mod tests {
             LspResult::Completions(items) => {
                 assert_eq!(items.len(), 1);
                 assert_eq!(items[0].insert, "greet");
+                assert_eq!(
+                    items[0].edit_range,
+                    Some((
+                        LspPosition {
+                            line: 2,
+                            character: 4
+                        },
+                        LspPosition {
+                            line: 2,
+                            character: 7
+                        }
+                    ))
+                );
             }
             other => panic!("unexpected: {other:?}"),
         }

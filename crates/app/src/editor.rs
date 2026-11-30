@@ -98,6 +98,10 @@ pub struct EditorState {
     redo_batch: usize,
     /// Soft-wrap preference for this buffer (default on for prose).
     pub(crate) word_wrap: bool,
+    /// Automatically close HTML/XML/JSX tags.
+    pub(crate) auto_close_tags: bool,
+    /// Automatically pair brackets and quotes.
+    pub(crate) auto_pairs: bool,
     wrap_active: bool,
     wrap_cols: usize,
     wrap_revision: u64,
@@ -131,6 +135,8 @@ impl Default for EditorState {
             undo_batch: 1,
             redo_batch: 1,
             word_wrap: false,
+            auto_close_tags: true,
+            auto_pairs: true,
             wrap_active: false,
             wrap_cols: 0,
             wrap_revision: u64::MAX,
@@ -186,6 +192,14 @@ impl EditorState {
 
     pub(crate) fn word_wrap_enabled(&self) -> bool {
         self.word_wrap
+    }
+
+    pub(crate) fn set_auto_close_tags(&mut self, on: bool) {
+        self.auto_close_tags = on;
+    }
+
+    pub(crate) fn set_auto_pairs(&mut self, on: bool) {
+        self.auto_pairs = on;
     }
 
     #[cfg(test)]
@@ -446,7 +460,38 @@ pub fn show(
             buffer.char_of(visual_row, column)
         };
         state.extra_cursors.clear();
-        state.cursor = Cursor::collapsed(target);
+        if response.triple_clicked() {
+            let line = buffer.line_col(target).0;
+            let start = buffer.line_start_char(line);
+            let end = buffer.line_end_char(line);
+            state.cursor = if end > start {
+                Cursor {
+                    anchor: start,
+                    head: end,
+                }
+            } else {
+                Cursor::collapsed(start)
+            };
+        } else if response.double_clicked() {
+            if let Some((start, end)) = word_range_at(buffer, target) {
+                state.cursor = Cursor {
+                    anchor: start,
+                    head: end,
+                };
+            } else if buffer
+                .char_at(target)
+                .is_some_and(|ch| !ch.is_whitespace() && ch != '\n')
+            {
+                state.cursor = Cursor {
+                    anchor: target,
+                    head: target + 1,
+                };
+            } else {
+                state.cursor = Cursor::collapsed(target);
+            }
+        } else {
+            state.cursor = Cursor::collapsed(target);
+        }
         state.goal_col = None;
         state.dragging = true;
         state.reveal_cursor = true;
@@ -918,6 +963,136 @@ fn is_word_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
 }
 
+fn tag_name_from_segment(segment: &[char]) -> Option<String> {
+    if segment.first() != Some(&'<') || segment.get(1) == Some(&'/') {
+        return None;
+    }
+    let mut index = 1;
+    let name_start = index;
+    while segment
+        .get(index)
+        .is_some_and(|ch| ch.is_alphanumeric() || matches!(ch, '_' | ':' | '-' | '.'))
+    {
+        index += 1;
+    }
+    if index == name_start {
+        return None; // doctype, comment, `<>` fragment
+    }
+    let name: String = segment[name_start..index].iter().collect();
+    if !name
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_alphabetic() || ch == '_')
+    {
+        return None;
+    }
+    Some(name)
+}
+
+fn web_document(buffer: &Buffer) -> bool {
+    buffer
+        .path()
+        .and_then(|path| path.extension())
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "html" | "htm" | "xml" | "svg" | "jsx" | "tsx"
+            )
+        })
+}
+
+/// Insert a soft newline after `<tag>|</tag>` so the pair becomes three
+/// indented lines. Returns the inserted text and the caret's offset into it.
+fn empty_tag_expansion(buffer: &Buffer, caret: usize) -> Option<(String, usize)> {
+    if !web_document(buffer) {
+        return None;
+    }
+    let (line, _) = buffer.line_col(caret);
+    let line_start = buffer.line_start_char(line);
+    let line_end = buffer.line_end_char(line);
+    let before = buffer.slice(line_start, caret);
+    let after = buffer.slice(caret, line_end);
+    let trimmed = before.trim_end();
+    if !trimmed.ends_with('>') {
+        return None;
+    }
+    let open = trimmed.rfind('<')?;
+    let segment: Vec<char> = trimmed[open..].chars().collect();
+    let tag = tag_name_from_segment(&segment)?;
+    if !after.starts_with(&format!("</{tag}>")) {
+        return None;
+    }
+    let indent: String = before
+        .chars()
+        .take_while(|ch| *ch == ' ' || *ch == '\t')
+        .collect();
+    let text = format!("\n{indent}    \n{indent}");
+    let caret_offset = 1 + indent.chars().count() + 4;
+    Some((text, caret_offset))
+}
+
+/// If the caret is at the end of an opening tag in a web document, return its
+/// name so typing `>` can insert the matching closing tag.
+fn closing_tag_for_caret(buffer: &Buffer, caret: usize) -> Option<String> {
+    let extension = buffer.path()?.extension()?.to_str()?.to_ascii_lowercase();
+    let web = matches!(
+        extension.as_str(),
+        "html" | "htm" | "xml" | "svg" | "jsx" | "tsx"
+    );
+    if !web {
+        return None;
+    }
+    let (line, _) = buffer.line_col(caret);
+    let start = buffer.line_start_char(line);
+    let before = buffer.slice(start, caret);
+    let chars: Vec<char> = before.chars().collect();
+    let open = chars.iter().rposition(|ch| *ch == '<')?;
+    let segment = &chars[open..];
+    if segment.contains(&'>') {
+        return None;
+    }
+    // A `>` inside an unterminated attribute value is text, not the tag end.
+    let mut quote = None;
+    for ch in segment.iter().skip(1) {
+        match quote {
+            Some(open_quote) if *ch == open_quote => quote = None,
+            Some(_) => {}
+            None if *ch == '"' || *ch == '\'' => quote = Some(*ch),
+            None => {}
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    let name = tag_name_from_segment(segment)?;
+    if segment.last() == Some(&'/') {
+        return None; // self-closing
+    }
+    let html = matches!(extension.as_str(), "html" | "htm");
+    let void = matches!(
+        name.to_ascii_lowercase().as_str(),
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    );
+    if html && void {
+        return None;
+    }
+    Some(name)
+}
+
 /// Typing path with the small conveniences expected of a code editor:
 /// bracket/quote pairs and stepping over an existing closing character.
 fn insert_typed(
@@ -934,51 +1109,64 @@ fn insert_typed(
     let chars: Vec<char> = text.chars().collect();
     if chars.len() == 1 {
         let ch = chars[0];
-        if let Some(close) = matching_close(ch) {
-            // Apostrophes inside words are apostrophes, not quote pairs.
-            if ch == '\''
-                && state.cursor.head > 0
-                && buffer
-                    .char_at(state.cursor.head - 1)
-                    .is_some_and(is_word_char)
-            {
-                insert_text(state, buffer, text, edits, spans);
-                return;
-            }
-            if state.cursor.is_selection() {
-                let (a, b) = state.cursor.range();
-                let selected = buffer.slice(a, b);
-                let selected_len = selected.chars().count();
-                insert_text(
-                    state,
-                    buffer,
-                    &format!("{ch}{selected}{close}"),
-                    edits,
-                    spans,
-                );
-                state.cursor = Cursor {
-                    anchor: a + 1,
-                    head: a + 1 + selected_len,
-                };
+        if ch == '>' && state.auto_close_tags && !state.cursor.is_selection() {
+            if let Some(tag) = closing_tag_for_caret(buffer, state.cursor.head) {
+                let caret = state.cursor.head;
+                insert_text(state, buffer, &format!("></{tag}>"), edits, spans);
+                state.cursor = Cursor::collapsed(caret + 1);
+                state.goal_col = None;
                 state.galleys.clear();
                 state.reveal_cursor = true;
                 return;
             }
-            insert_text(state, buffer, &format!("{ch}{close}"), edits, spans);
-            state.cursor = Cursor::collapsed(state.cursor.head.saturating_sub(1));
-            state.galleys.clear();
-            state.reveal_cursor = true;
-            return;
         }
-        if matches!(ch, ')' | ']' | '}' | '"' | '\'' | '`')
-            && !state.cursor.is_selection()
-            && buffer.char_at(state.cursor.head) == Some(ch)
-        {
-            state.cursor = Cursor::collapsed(state.cursor.head + 1);
-            state.goal_col = None;
-            state.galleys.clear();
-            state.reveal_cursor = true;
-            return;
+        if state.auto_pairs {
+            if let Some(close) = matching_close(ch) {
+                // Apostrophes inside words are apostrophes, not quote pairs.
+                if ch == '\''
+                    && state.cursor.head > 0
+                    && buffer
+                        .char_at(state.cursor.head - 1)
+                        .is_some_and(is_word_char)
+                {
+                    insert_text(state, buffer, text, edits, spans);
+                    return;
+                }
+                if state.cursor.is_selection() {
+                    let (a, b) = state.cursor.range();
+                    let selected = buffer.slice(a, b);
+                    let selected_len = selected.chars().count();
+                    insert_text(
+                        state,
+                        buffer,
+                        &format!("{ch}{selected}{close}"),
+                        edits,
+                        spans,
+                    );
+                    state.cursor = Cursor {
+                        anchor: a + 1,
+                        head: a + 1 + selected_len,
+                    };
+                    state.galleys.clear();
+                    state.reveal_cursor = true;
+                    return;
+                }
+                insert_text(state, buffer, &format!("{ch}{close}"), edits, spans);
+                state.cursor = Cursor::collapsed(state.cursor.head.saturating_sub(1));
+                state.galleys.clear();
+                state.reveal_cursor = true;
+                return;
+            }
+            if matches!(ch, ')' | ']' | '}' | '"' | '\'' | '`')
+                && !state.cursor.is_selection()
+                && buffer.char_at(state.cursor.head) == Some(ch)
+            {
+                state.cursor = Cursor::collapsed(state.cursor.head + 1);
+                state.goal_col = None;
+                state.galleys.clear();
+                state.reveal_cursor = true;
+                return;
+            }
         }
     }
     insert_text(state, buffer, text, edits, spans);
@@ -1424,18 +1612,22 @@ fn after_undo(state: &mut EditorState, buffer: &Buffer) {
 
 // ---- keyboard ------------------------------------------------------------------
 
+fn word_range_at(buffer: &Buffer, position: usize) -> Option<(usize, usize)> {
+    let mut start = position;
+    while start > 0 && buffer.char_at(start - 1).is_some_and(buffer::is_word_char) {
+        start -= 1;
+    }
+    let mut end = position;
+    while end < buffer.len_chars() && buffer.char_at(end).is_some_and(buffer::is_word_char) {
+        end += 1;
+    }
+    (end > start).then_some((start, end))
+}
+
 fn select_next_occurrence(state: &mut EditorState, buffer: &Buffer) {
     let (a, b) = state.cursor.range();
     if a == b {
-        let mut start = a;
-        while start > 0 && buffer.char_at(start - 1).is_some_and(buffer::is_word_char) {
-            start -= 1;
-        }
-        let mut end = a;
-        while end < buffer.len_chars() && buffer.char_at(end).is_some_and(buffer::is_word_char) {
-            end += 1;
-        }
-        if end > start {
+        if let Some((start, end)) = word_range_at(buffer, a) {
             state.cursor = Cursor {
                 anchor: start,
                 head: end,
@@ -1652,6 +1844,17 @@ fn handle_key(
 
     match key {
         Key::Enter => {
+            if state.auto_close_tags && !state.cursor.is_selection() {
+                if let Some((text, caret_offset)) = empty_tag_expansion(buffer, state.cursor.head) {
+                    let caret = state.cursor.head;
+                    insert_text(state, buffer, &text, edits, spans);
+                    state.cursor = Cursor::collapsed(caret + caret_offset);
+                    state.goal_col = None;
+                    state.galleys.clear();
+                    state.reveal_cursor = true;
+                    return;
+                }
+            }
             let indent = auto_indent(buffer, state.cursor.head);
             insert_text(state, buffer, &format!("\n{indent}"), edits, spans);
         }
@@ -2394,6 +2597,39 @@ mod tests {
         ];
         state.line_first_row = vec![0, 3];
         state
+    }
+
+    #[test]
+    #[ignore = "manual performance check"]
+    fn wrap_layout_benchmark_4k_lines() {
+        let line = "word ".repeat(40);
+        let text = vec![line; 4_000].join("\n");
+        let buffer = Buffer::from_text(&text);
+        let mut state = EditorState::default();
+        state.word_wrap = true;
+        let metrics = Metrics {
+            font_id: FontId::monospace(14.0),
+            row_height: 20.0,
+            char_width: 8.0,
+        };
+        let started = std::time::Instant::now();
+        ensure_wrap_layout(&mut state, &buffer, &metrics, 900.0);
+        eprintln!(
+            "wrap layout {} lines / {} chars: {:?} ({} visual rows)",
+            buffer.line_count(),
+            buffer.len_chars(),
+            started.elapsed(),
+            state.visual_rows.len()
+        );
+    }
+
+    #[test]
+    fn double_click_word_boundaries_find_the_identifier() {
+        let buffer = Buffer::from_text("let value = other;\n");
+        assert_eq!(word_range_at(&buffer, 6), Some((4, 9)));
+        assert_eq!(word_range_at(&buffer, 4), Some((4, 9)));
+        assert_eq!(word_range_at(&buffer, 9), Some((4, 9)));
+        assert_eq!(word_range_at(&buffer, 10), None);
     }
 
     #[test]

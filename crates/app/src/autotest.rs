@@ -2032,6 +2032,206 @@ fn markdown_wraps_by_default_and_can_toggle_off() {
 }
 
 #[test]
+fn html_tags_close_and_expand_without_void_or_self_closing_noise() {
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "html_tags");
+    let dir = tempfile::Builder::new()
+        .prefix("glyphtmltags")
+        .tempdir()
+        .unwrap();
+    let path = dir.path().join("index.html");
+    std::fs::write(&path, "").unwrap();
+    h.state_mut().open_file_for_test(path);
+    settle(&mut h, 150);
+    frames(&mut h, 2);
+
+    type_text(&h, "<head>");
+    frames(&mut h, 3);
+    assert_eq!(h.state().buffer_text(), "<head></head>");
+    assert_eq!(h.state().cursor_head(), 6, "caret sits inside the tag");
+
+    key(&h, eframe::egui::Key::Enter, false, false);
+    frames(&mut h, 3);
+    assert_eq!(h.state().buffer_text(), "<head>\n    \n</head>");
+    assert_eq!(h.state().line_col(), (1, 4));
+    save_png(&mut h, "html_tag_expand");
+
+    // Void and self-closing tags stay untouched.
+    let mut h2 = harness_with(&sample, "html_void");
+    let path = dir.path().join("void.html");
+    std::fs::write(&path, "").unwrap();
+    h2.state_mut().open_file_for_test(path);
+    settle(&mut h2, 150);
+    type_text(&h2, "<meta>");
+    frames(&mut h2, 2);
+    assert_eq!(h2.state().buffer_text(), "<meta>");
+    type_text(&h2, "<img/>");
+    frames(&mut h2, 2);
+    assert_eq!(h2.state().buffer_text(), "<meta><img/>");
+}
+
+#[test]
+fn settings_overlay_toggles_tag_closing() {
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "settings_ui");
+    key(&h, eframe::egui::Key::Comma, true, true);
+    frames(&mut h, 3);
+    assert!(h.state().settings_open_for_test());
+    save_png(&mut h, "settings_editor");
+
+    // Editor section, first row is auto-close tags.
+    key(&h, eframe::egui::Key::Enter, false, false);
+    frames(&mut h, 2);
+    assert!(!h.state().auto_close_tags_for_test());
+    key(&h, eframe::egui::Key::Escape, false, false);
+    frames(&mut h, 2);
+    assert!(!h.state().settings_open_for_test());
+
+    let dir = tempfile::Builder::new()
+        .prefix("glyphsettingshtml")
+        .tempdir()
+        .unwrap();
+    let path = dir.path().join("index.html");
+    std::fs::write(&path, "").unwrap();
+    h.state_mut().open_file_for_test(path);
+    settle(&mut h, 120);
+    type_text(&h, "<head>");
+    frames(&mut h, 2);
+    assert_eq!(
+        h.state().buffer_text(),
+        "<head>",
+        "the setting really disables tag closing"
+    );
+}
+
+#[test]
+fn settings_keys_section_renders() {
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "settings_keys_view");
+    key(&h, eframe::egui::Key::Comma, true, true);
+    frames(&mut h, 2);
+    key(&h, eframe::egui::Key::Tab, false, false);
+    frames(&mut h, 2);
+    key(&h, eframe::egui::Key::Tab, false, false);
+    frames(&mut h, 2);
+    save_png(&mut h, "settings_keys");
+}
+
+#[test]
+fn settings_can_rebind_a_shortcut() {
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "settings_keys");
+    assert!(h.state_mut().begin_key_capture_for_test("find"));
+    frames(&mut h, 2);
+    key(&h, eframe::egui::Key::U, true, true);
+    frames(&mut h, 3);
+    assert_eq!(
+        h.state().keybinding_label_for_test("find").as_deref(),
+        Some("Ctrl+Shift+U")
+    );
+
+    key(&h, eframe::egui::Key::U, true, true);
+    frames(&mut h, 3);
+    assert!(
+        h.state().search_open_for_test(),
+        "the new binding opens find in the app"
+    );
+    key(&h, eframe::egui::Key::Escape, false, false);
+    frames(&mut h, 2);
+}
+
+#[test]
+fn ctrl_f_prefills_the_selected_text() {
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "find_selection");
+    h.state_mut().set_selection_for_test(3, 9);
+    frames(&mut h, 2);
+    key(&h, eframe::egui::Key::F, true, false);
+    frames(&mut h, 3);
+    assert_eq!(h.state().find_query_for_test(), "sample");
+    key(&h, eframe::egui::Key::Escape, false, false);
+    frames(&mut h, 2);
+}
+
+#[test]
+fn disk_changes_reload_clean_buffers_and_warn_when_dirty() {
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "disk_change");
+    let dir = tempfile::Builder::new()
+        .prefix("glyphdiskchange")
+        .tempdir()
+        .unwrap();
+    let path = dir.path().join("live.py");
+    std::fs::write(&path, "one\n").unwrap();
+    h.state_mut().open_file_for_test(path.clone());
+    settle(&mut h, 120);
+    assert_eq!(h.state().buffer_text(), "one\n");
+
+    std::fs::write(&path, "two-long\n").unwrap();
+    h.state_mut().check_disk_for_test();
+    frames(&mut h, 2);
+    assert_eq!(
+        h.state().buffer_text(),
+        "two-long\n",
+        "clean buffers reload silently"
+    );
+
+    type_text(&h, "x");
+    frames(&mut h, 2);
+    std::fs::write(&path, "three-longer\n").unwrap();
+    h.state_mut().check_disk_for_test();
+    frames(&mut h, 2);
+    assert!(h.state().external_conflict_open());
+    assert_eq!(
+        h.state().buffer_text(),
+        "xtwo-long\n",
+        "dirty buffers are never silently overwritten"
+    );
+    save_png(&mut h, "disk_conflict");
+
+    let other = dir.path().join("other.py");
+    std::fs::write(&other, "other\n").unwrap();
+    h.state_mut().open_file_for_test(other);
+    frames(&mut h, 2);
+    assert_eq!(
+        h.state().current_path().unwrap(),
+        path.canonicalize().unwrap(),
+        "a conflicted buffer must not be discarded by navigation"
+    );
+
+    h.state_mut().reload_disk_for_test();
+    frames(&mut h, 2);
+    assert_eq!(h.state().buffer_text(), "three-longer\n");
+    assert!(!h.state().external_conflict_open());
+}
+
+#[test]
+fn autosave_does_not_overwrite_an_external_change() {
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "disk_autosave_conflict");
+    let dir = tempfile::Builder::new()
+        .prefix("glyphdiskautosave")
+        .tempdir()
+        .unwrap();
+    let path = dir.path().join("live.py");
+    std::fs::write(&path, "one\n").unwrap();
+    h.state_mut().open_file_for_test(path.clone());
+    settle(&mut h, 120);
+    type_text(&h, "x");
+    std::fs::write(&path, "external-long\n").unwrap();
+    settle(&mut h, 700);
+    frames(&mut h, 3);
+
+    assert!(h.state().external_conflict_open());
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "external-long\n",
+        "autosave must never clobber the external version"
+    );
+    assert!(h.state().buffer_text().starts_with('x'));
+}
+
+#[test]
 fn lsp_command_explains_unsupported_files_without_starting_a_server() {
     let sample = sample_py();
     let mut h = harness_with(&sample, "lsp_unsupported");
@@ -2078,6 +2278,30 @@ fn lsp_completion_enter_inserts_the_selected_item() {
         h.state().buffer_text().starts_with("greet"),
         "the selected completion was inserted at the caret"
     );
+}
+
+#[test]
+fn lsp_completion_replaces_the_typed_prefix() {
+    let sample = sample_py();
+    let mut h = harness_with(&sample, "lsp_completion_prefix");
+    let dir = tempfile::Builder::new()
+        .prefix("glyphlspprefix")
+        .tempdir()
+        .unwrap();
+    let path = dir.path().join("prefix.py");
+    std::fs::write(&path, "pri\n").unwrap();
+    h.state_mut().open_file_for_test(path);
+    settle(&mut h, 150);
+    key(&h, eframe::egui::Key::End, false, false);
+    frames(&mut h, 2);
+    assert_eq!(h.state().line_col(), (0, 3));
+
+    h.state_mut()
+        .set_lsp_completion_for_test(&[("print", "print")]);
+    frames(&mut h, 2);
+    key(&h, eframe::egui::Key::Enter, false, false);
+    frames(&mut h, 3);
+    assert_eq!(h.state().buffer_text(), "print\n");
 }
 
 #[test]

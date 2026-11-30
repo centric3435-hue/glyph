@@ -6,7 +6,8 @@ use crate::highlight_worker::HighlightHandle;
 use crate::index_worker::{IndexEvent, IndexWorker};
 use crate::ipc::IpcMessage;
 use crate::lsp::{
-    self, Language, LspEvent, LspLocation, LspManager, LspResult, RequestContext, RequestKind,
+    self, Language, LspEvent, LspLocation, LspManager, LspPosition, LspResult, RequestContext,
+    RequestKind,
 };
 use crate::project_worker::ProjectWorker;
 use crate::save_worker::SaveHandle;
@@ -59,6 +60,317 @@ const WORKSPACE_REFRESH_GAP: Duration = Duration::from_millis(500);
 const FONT_PRESETS: [(f32, &str); 3] = [(14.0, "Small"), (17.0, "Medium"), (20.0, "Large")];
 const DEFAULT_FONT_SIZE: f32 = 20.0;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Action {
+    Save,
+    SaveAs,
+    Find,
+    Replace,
+    Goto,
+    WorkspaceSearch,
+    ProjectFiles,
+    OpenAnywhere,
+    Recent,
+    Palette,
+    Settings,
+    NewFile,
+    NewFolder,
+    Rename,
+    Terminal,
+    Check,
+    WordWrap,
+    Theme,
+    Definition,
+    References,
+    Hover,
+    Completion,
+    Quit,
+}
+
+const ACTIONS: [Action; 23] = [
+    Action::Save,
+    Action::SaveAs,
+    Action::Find,
+    Action::Replace,
+    Action::Goto,
+    Action::WorkspaceSearch,
+    Action::ProjectFiles,
+    Action::OpenAnywhere,
+    Action::Recent,
+    Action::Palette,
+    Action::Settings,
+    Action::NewFile,
+    Action::NewFolder,
+    Action::Rename,
+    Action::Terminal,
+    Action::Check,
+    Action::WordWrap,
+    Action::Theme,
+    Action::Definition,
+    Action::References,
+    Action::Hover,
+    Action::Completion,
+    Action::Quit,
+];
+
+impl Action {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Save => "save",
+            Self::SaveAs => "save_as",
+            Self::Find => "find",
+            Self::Replace => "replace",
+            Self::Goto => "goto",
+            Self::WorkspaceSearch => "workspace_search",
+            Self::ProjectFiles => "project_files",
+            Self::OpenAnywhere => "open_anywhere",
+            Self::Recent => "recent",
+            Self::Palette => "palette",
+            Self::Settings => "settings",
+            Self::NewFile => "new_file",
+            Self::NewFolder => "new_folder",
+            Self::Rename => "rename",
+            Self::Terminal => "terminal",
+            Self::Check => "check",
+            Self::WordWrap => "word_wrap",
+            Self::Theme => "theme",
+            Self::Definition => "definition",
+            Self::References => "references",
+            Self::Hover => "hover",
+            Self::Completion => "completion",
+            Self::Quit => "quit",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Save => "Save now",
+            Self::SaveAs => "Save as…",
+            Self::Find => "Find in file",
+            Self::Replace => "Replace in file",
+            Self::Goto => "Go to line",
+            Self::WorkspaceSearch => "Search workspace",
+            Self::ProjectFiles => "Search project files",
+            Self::OpenAnywhere => "Find file or folder anywhere",
+            Self::Recent => "Recent projects",
+            Self::Palette => "Command palette",
+            Self::Settings => "Settings",
+            Self::NewFile => "New file",
+            Self::NewFolder => "New folder",
+            Self::Rename => "Rename current file",
+            Self::Terminal => "Toggle terminal",
+            Self::Check => "Toggle problems",
+            Self::WordWrap => "Toggle word wrap",
+            Self::Theme => "Toggle theme",
+            Self::Definition => "Go to definition",
+            Self::References => "Find references",
+            Self::Hover => "Hover information",
+            Self::Completion => "Complete at caret",
+            Self::Quit => "Quit glyph",
+        }
+    }
+
+    fn default_combo(self) -> KeyCombo {
+        let combo = |ctrl, shift, alt, key| KeyCombo {
+            key,
+            ctrl,
+            shift,
+            alt,
+        };
+        match self {
+            Self::Save => combo(true, false, false, Key::S),
+            Self::SaveAs => combo(true, true, false, Key::S),
+            Self::Find => combo(true, false, false, Key::F),
+            Self::Replace => combo(true, false, false, Key::H),
+            Self::Goto => combo(true, false, false, Key::G),
+            Self::WorkspaceSearch => combo(true, true, false, Key::F),
+            Self::ProjectFiles => combo(true, false, false, Key::P),
+            Self::OpenAnywhere => combo(true, false, false, Key::O),
+            Self::Recent => combo(true, false, false, Key::R),
+            Self::Palette => combo(true, true, false, Key::P),
+            Self::Settings => combo(true, true, false, Key::Comma),
+            Self::NewFile => combo(true, false, false, Key::N),
+            Self::NewFolder => combo(true, true, false, Key::N),
+            Self::Rename => combo(false, false, false, Key::F2),
+            Self::Terminal => combo(true, false, false, Key::T),
+            Self::Check => combo(true, true, false, Key::E),
+            Self::WordWrap => combo(false, false, true, Key::Z),
+            Self::Theme => combo(true, true, false, Key::D),
+            Self::Definition => combo(false, false, false, Key::F12),
+            Self::References => combo(false, true, false, Key::F12),
+            Self::Hover => combo(true, false, false, Key::K),
+            Self::Completion => combo(true, false, false, Key::Space),
+            Self::Quit => combo(true, false, false, Key::Q),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct KeyCombo {
+    key: Key,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+}
+
+impl KeyCombo {
+    fn modifiers(self) -> Modifiers {
+        Modifiers {
+            ctrl: self.ctrl,
+            shift: self.shift,
+            alt: self.alt,
+            mac_cmd: false,
+            command: false,
+        }
+    }
+
+    fn from_event(key: Key, modifiers: Modifiers) -> Self {
+        Self {
+            key,
+            ctrl: modifiers.ctrl || modifiers.command,
+            shift: modifiers.shift,
+            alt: modifiers.alt,
+        }
+    }
+
+    fn label(self) -> String {
+        let mut parts = Vec::new();
+        if self.ctrl {
+            parts.push("Ctrl".to_string());
+        }
+        if self.shift {
+            parts.push("Shift".to_string());
+        }
+        if self.alt {
+            parts.push("Alt".to_string());
+        }
+        parts.push(
+            match self.key {
+                Key::Comma => ",",
+                Key::Period => ".",
+                Key::Slash => "/",
+                Key::Backslash => "\\",
+                Key::Backtick => "`",
+                Key::Minus => "-",
+                Key::Equals => "=",
+                Key::Plus => "Plus",
+                Key::Semicolon => ";",
+                Key::Colon => ":",
+                other => other.name(),
+            }
+            .to_string(),
+        );
+        parts.join("+")
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let parts: Vec<&str> = text.split('+').filter(|part| !part.is_empty()).collect();
+        let (key_name, modifier_parts) = parts.split_last()?;
+        let key = Key::from_name(key_name)?;
+        let mut combo = Self {
+            key,
+            ctrl: false,
+            shift: false,
+            alt: false,
+        };
+        for modifier in modifier_parts {
+            match modifier.to_ascii_lowercase().as_str() {
+                "ctrl" | "control" => combo.ctrl = true,
+                "shift" => combo.shift = true,
+                "alt" | "option" => combo.alt = true,
+                _ => return None,
+            }
+        }
+        Some(combo)
+    }
+
+    /// A plain letter/digit would make normal typing impossible.
+    fn is_safe(self) -> bool {
+        self.ctrl
+            || self.alt
+            || matches!(
+                self.key,
+                Key::F1
+                    | Key::F2
+                    | Key::F3
+                    | Key::F4
+                    | Key::F5
+                    | Key::F6
+                    | Key::F7
+                    | Key::F8
+                    | Key::F9
+                    | Key::F10
+                    | Key::F11
+                    | Key::F12
+                    | Key::Escape
+            )
+    }
+}
+
+#[derive(Clone, Debug)]
+struct KeyBindings {
+    map: HashMap<Action, KeyCombo>,
+}
+
+impl Default for KeyBindings {
+    fn default() -> Self {
+        Self {
+            map: ACTIONS
+                .iter()
+                .map(|action| (*action, action.default_combo()))
+                .collect(),
+        }
+    }
+}
+
+impl KeyBindings {
+    fn from_settings(saved: &HashMap<String, String>) -> Self {
+        let mut bindings = Self::default();
+        for action in ACTIONS {
+            if let Some(text) = saved.get(action.id()) {
+                if let Some(combo) = KeyCombo::parse(text) {
+                    bindings.map.insert(action, combo);
+                }
+            }
+        }
+        bindings
+    }
+
+    fn to_settings(&self) -> HashMap<String, String> {
+        ACTIONS
+            .iter()
+            .map(|action| (action.id().to_string(), self.get(*action).label()))
+            .collect()
+    }
+
+    fn get(&self, action: Action) -> KeyCombo {
+        self.map
+            .get(&action)
+            .copied()
+            .unwrap_or_else(|| action.default_combo())
+    }
+
+    fn set(&mut self, action: Action, combo: KeyCombo) {
+        self.map.insert(action, combo);
+    }
+
+    fn reset(&mut self, action: Action) {
+        self.map.insert(action, action.default_combo());
+    }
+
+    fn owner(&self, combo: KeyCombo, except: Action) -> Option<Action> {
+        ACTIONS
+            .iter()
+            .copied()
+            .find(|action| *action != except && self.get(*action) == combo)
+    }
+
+    fn consume(&self, ui: &mut egui::Ui, action: Action) -> bool {
+        let combo = self.get(action);
+        ui.input_mut(|i| i.consume_key(combo.modifiers(), combo.key))
+    }
+}
+
 fn preset_index(size: f32) -> usize {
     let mut best = 0;
     let mut best_diff = f32::MAX;
@@ -110,6 +422,19 @@ struct Settings {
     /// None = wrap prose automatically; Some = user's global choice.
     #[serde(default)]
     word_wrap: Option<bool>,
+    /// Close HTML/XML/JSX tags automatically.
+    #[serde(default = "default_true")]
+    auto_close_tags: bool,
+    /// Automatically pair brackets and quotes.
+    #[serde(default = "default_true")]
+    auto_pairs: bool,
+    /// User overrides for the small set of configurable shortcuts.
+    #[serde(default)]
+    keybindings: HashMap<String, String>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_terminal_height() -> f32 {
@@ -127,6 +452,9 @@ impl Default for Settings {
             terminal_shell: None,
             terminal_height: default_terminal_height(),
             word_wrap: None,
+            auto_close_tags: true,
+            auto_pairs: true,
+            keybindings: HashMap::new(),
         }
     }
 }
@@ -178,6 +506,35 @@ struct LspListItem {
     detail: Option<String>,
     location: Option<LspLocation>,
     insert: Option<String>,
+    edit_range: Option<(LspPosition, LspPosition)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DiskStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+struct ExternalConflict {
+    path: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SettingsSection {
+    #[default]
+    Editor,
+    Appearance,
+    Keys,
+}
+
+#[derive(Default)]
+struct SettingsUiState {
+    open: bool,
+    section: SettingsSection,
+    selected: usize,
+    capturing: Option<Action>,
+    notice: Option<String>,
+    scroll_to_selected: bool,
 }
 
 #[derive(Default)]
@@ -428,6 +785,16 @@ fn command_list() -> &'static [CommandDef] {
                 run: |glyph, ctx| glyph.toggle_theme(ctx),
             },
             CommandDef {
+                label: "Settings",
+                shortcut: "Ctrl+Shift+,",
+                run: |glyph, _ctx| glyph.open_settings(),
+            },
+            CommandDef {
+                label: "Reveal settings file",
+                shortcut: "",
+                run: |glyph, _ctx| glyph.reveal_settings_file(),
+            },
+            CommandDef {
                 label: "Font size: Large (default)",
                 shortcut: "Ctrl+Plus",
                 run: |glyph, ctx| glyph.set_font_size(ctx, FONT_PRESETS[2].0),
@@ -457,11 +824,11 @@ fn command_list() -> &'static [CommandDef] {
                 shortcut: "Ctrl+F",
                 run: |glyph, _ctx| {
                     glyph.finder.open = false;
-                    glyph.search.open_find();
+                    glyph.open_find();
                 },
             },
             CommandDef {
-                label: "Check current file",
+                label: "Toggle problems",
                 shortcut: "Ctrl+Shift+E",
                 run: |glyph, _ctx| glyph.check_current_file(),
             },
@@ -510,7 +877,7 @@ fn command_list() -> &'static [CommandDef] {
                 shortcut: "Ctrl+H",
                 run: |glyph, _ctx| {
                     glyph.finder.open = false;
-                    glyph.search.open_replace();
+                    glyph.open_replace();
                 },
             },
             CommandDef {
@@ -1128,6 +1495,14 @@ pub struct Glyph {
     terminal_height: f32,
     terminal_shell: Option<Vec<String>>,
     word_wrap_setting: Option<bool>,
+    auto_close_tags: bool,
+    auto_pairs: bool,
+    keybindings: KeyBindings,
+    settings_ui: SettingsUiState,
+    disk_stamp: Option<DiskStamp>,
+    save_pending: bool,
+    external_conflict: Option<ExternalConflict>,
+    last_disk_check: Instant,
     ipc: Option<std::sync::mpsc::Receiver<IpcMessage>>,
     /// The item currently hovering over the window during a native drag.
     drop_hover: Option<PathBuf>,
@@ -1174,6 +1549,7 @@ impl Glyph {
             }),
             None => Buffer::from_text(""),
         };
+        let disk_stamp = buffer.path().and_then(disk_stamp_of);
 
         let mut app = Self {
             theme,
@@ -1226,6 +1602,14 @@ impl Glyph {
             terminal_height: settings.terminal_height.clamp(120.0, 900.0),
             terminal_shell: settings.terminal_shell.clone(),
             word_wrap_setting: settings.word_wrap,
+            auto_close_tags: settings.auto_close_tags,
+            auto_pairs: settings.auto_pairs,
+            keybindings: KeyBindings::from_settings(&settings.keybindings),
+            settings_ui: SettingsUiState::default(),
+            disk_stamp,
+            save_pending: false,
+            external_conflict: None,
+            last_disk_check: Instant::now(),
             ipc: None,
             drop_hover: None,
             #[cfg(test)]
@@ -1233,6 +1617,8 @@ impl Glyph {
             settings_dir: settings_dir.clone(),
             error,
         };
+        app.editor.set_auto_close_tags(app.auto_close_tags);
+        app.editor.set_auto_pairs(app.auto_pairs);
         app.request_highlight(true);
         if let Some(path) = &initial_path {
             let wrap = app
@@ -1323,6 +1709,8 @@ impl Glyph {
             return;
         }
         self.close_problems();
+        self.close_lsp();
+        self.external_conflict = None;
         // Opening something inside the chosen workspace satisfies the
         // "find me a file there" promise; do not replace it later.
         if self
@@ -1334,7 +1722,14 @@ impl Glyph {
         }
         // Autosave means never blocking a switch on "unsaved changes": flush
         // the outgoing buffer, then swap. Nothing typed is ever discarded.
-        self.flush_save();
+        if self.buffer.dirty() {
+            self.flush_save();
+            if self.buffer.dirty() {
+                // External conflict or a failed write: keep the current buffer
+                // rather than silently discarding unsaved work.
+                return;
+            }
+        }
         match Buffer::open(&path) {
             Ok(buffer) => {
                 self.buffer = buffer;
@@ -1349,6 +1744,11 @@ impl Glyph {
                     .word_wrap_setting
                     .unwrap_or_else(|| default_word_wrap(&path));
                 self.editor.set_word_wrap(wrap);
+                self.editor.set_auto_close_tags(self.auto_close_tags);
+                self.editor.set_auto_pairs(self.auto_pairs);
+                self.disk_stamp = disk_stamp_of(&path);
+                self.save_pending = false;
+                self.last_disk_check = Instant::now();
                 self.highlight.spans = None;
                 self.last_edit = None;
                 self.error = None;
@@ -1367,6 +1767,8 @@ impl Glyph {
             || self.file_op.open
             || self.problems.open
             || self.lsp_ui.open
+            || self.external_conflict.is_some()
+            || self.settings_ui.open
             || self.search.any_open()
     }
 
@@ -1387,6 +1789,425 @@ impl Glyph {
             .unwrap_or_else(|| PathBuf::from("."))
     }
 
+    fn open_settings(&mut self) {
+        self.close_problems();
+        self.finder.open = false;
+        self.palette.open = false;
+        self.save_as.open = false;
+        self.file_op.open = false;
+        self.search.close_all();
+        self.close_lsp();
+        self.settings_ui = SettingsUiState {
+            open: true,
+            ..Default::default()
+        };
+    }
+
+    fn reveal_settings_file(&mut self) {
+        let Some(root) = config_root(self.settings_dir.as_deref()) else {
+            return;
+        };
+        let path = root.join("settings.json");
+        if !path.exists() {
+            save_settings(self);
+        }
+        #[cfg(not(test))]
+        {
+            let argument = format!("/select,{}", path.display());
+            match std::process::Command::new("explorer.exe")
+                .arg(argument)
+                .spawn()
+            {
+                Ok(_) => self.error = None,
+                Err(error) => self.error = Some(format!("couldn't open Explorer: {error}")),
+            }
+        }
+        #[cfg(test)]
+        {
+            let _ = path;
+        }
+    }
+
+    fn settings_row_count(&self) -> usize {
+        match self.settings_ui.section {
+            SettingsSection::Editor => 3,
+            SettingsSection::Appearance => 3,
+            SettingsSection::Keys => ACTIONS.len(),
+        }
+    }
+
+    fn toggle_auto_close_tags(&mut self) {
+        self.auto_close_tags = !self.auto_close_tags;
+        self.editor.set_auto_close_tags(self.auto_close_tags);
+        save_settings(self);
+    }
+
+    fn toggle_auto_pairs(&mut self) {
+        self.auto_pairs = !self.auto_pairs;
+        self.editor.set_auto_pairs(self.auto_pairs);
+        save_settings(self);
+    }
+
+    fn cycle_font_size(&mut self, ctx: &egui::Context) {
+        let next = (preset_index(self.theme.font_size) + 1) % FONT_PRESETS.len();
+        self.set_font_size(ctx, FONT_PRESETS[next].0);
+    }
+
+    fn activate_settings_row(&mut self, ctx: &egui::Context) {
+        let index = self.settings_ui.selected;
+        match self.settings_ui.section {
+            SettingsSection::Editor => match index {
+                0 => self.toggle_auto_close_tags(),
+                1 => self.toggle_auto_pairs(),
+                2 => self.toggle_word_wrap(),
+                _ => {}
+            },
+            SettingsSection::Appearance => match index {
+                0 => self.toggle_theme(ctx),
+                1 => self.cycle_font_size(ctx),
+                2 => self.reveal_settings_file(),
+                _ => {}
+            },
+            SettingsSection::Keys => {
+                if let Some(action) = ACTIONS.get(index).copied() {
+                    self.settings_ui.capturing = Some(action);
+                    self.settings_ui.notice = None;
+                }
+            }
+        }
+    }
+
+    fn capture_settings_key(&mut self, ui: &mut egui::Ui) {
+        let Some(action) = self.settings_ui.capturing else {
+            return;
+        };
+        let mut captured = None;
+        let mut cancel = false;
+        let mut reset = false;
+        ui.input_mut(|input| {
+            input.events.retain(|event| match event {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => {
+                    if *key == Key::Escape {
+                        cancel = true;
+                    } else if matches!(*key, Key::Backspace | Key::Delete) {
+                        reset = true;
+                    } else {
+                        captured = Some((*key, *modifiers));
+                    }
+                    false
+                }
+                egui::Event::Key { .. } => false,
+                _ => true,
+            });
+        });
+        if cancel {
+            self.settings_ui.capturing = None;
+            self.settings_ui.notice = None;
+            return;
+        }
+        if reset {
+            self.keybindings.reset(action);
+            save_settings(self);
+            self.settings_ui.capturing = None;
+            self.settings_ui.notice = Some("Reset to default".into());
+            return;
+        }
+        let Some((key, modifiers)) = captured else {
+            return;
+        };
+        let combo = KeyCombo::from_event(key, modifiers);
+        if !combo.is_safe() {
+            self.settings_ui.notice = Some("Use Ctrl/Alt or a function key".into());
+            return;
+        }
+        if let Some(owner) = self.keybindings.owner(combo, action) {
+            self.settings_ui.notice = Some(format!("Already used by {}", owner.label()));
+            return;
+        }
+        self.keybindings.set(action, combo);
+        save_settings(self);
+        self.settings_ui.capturing = None;
+        self.settings_ui.notice = Some("Shortcut saved".into());
+    }
+
+    fn update_settings(&mut self, ui: &mut egui::Ui) {
+        if !self.settings_ui.open || self.settings_ui.capturing.is_some() {
+            return;
+        }
+        if self.finder.open
+            || self.palette.open
+            || self.save_as.open
+            || self.file_op.open
+            || self.problems.open
+            || self.lsp_ui.open
+            || self.external_conflict.is_some()
+            || self.search.any_open()
+        {
+            self.settings_ui.open = false;
+            return;
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.settings_ui.open = false;
+            return;
+        }
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::NONE
+        };
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab)) {
+            self.settings_ui.section = match self.settings_ui.section {
+                SettingsSection::Editor => SettingsSection::Appearance,
+                SettingsSection::Appearance => SettingsSection::Keys,
+                SettingsSection::Keys => SettingsSection::Editor,
+            };
+            self.settings_ui.selected = 0;
+            self.settings_ui.scroll_to_selected = true;
+        }
+        if ui.input_mut(|i| i.consume_key(shift, Key::Tab)) {
+            self.settings_ui.section = match self.settings_ui.section {
+                SettingsSection::Editor => SettingsSection::Keys,
+                SettingsSection::Appearance => SettingsSection::Editor,
+                SettingsSection::Keys => SettingsSection::Appearance,
+            };
+            self.settings_ui.selected = 0;
+            self.settings_ui.scroll_to_selected = true;
+        }
+        let count = self.settings_row_count();
+        if count == 0 {
+            return;
+        }
+        self.settings_ui.selected = self.settings_ui.selected.min(count - 1);
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+            self.settings_ui.selected = (self.settings_ui.selected + 1) % count;
+            self.settings_ui.scroll_to_selected = true;
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+            self.settings_ui.selected = (self.settings_ui.selected + count - 1) % count;
+            self.settings_ui.scroll_to_selected = true;
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+            self.activate_settings_row(ui.ctx());
+        }
+    }
+
+    #[allow(deprecated)]
+    fn show_settings(&mut self, ctx: &egui::Context) {
+        if !self.settings_ui.open {
+            return;
+        }
+        let theme = self.theme.clone();
+        let row_h = (theme.font_size * 1.55).max(30.0);
+        let accent_soft = row_accent(&theme);
+        let section = self.settings_ui.section;
+        let selected = self.settings_ui.selected;
+        let scroll_to_selected = self.settings_ui.scroll_to_selected;
+        let capturing = self.settings_ui.capturing;
+        let notice = self.settings_ui.notice.clone();
+        let auto_close = self.auto_close_tags;
+        let auto_pairs = self.auto_pairs;
+        let word_wrap = match self.word_wrap_setting {
+            None => "Auto (prose)",
+            Some(true) => "On",
+            Some(false) => "Off",
+        };
+        let font_label = FONT_PRESETS[preset_index(self.theme.font_size)].1;
+        let settings_path = config_root(self.settings_dir.as_deref())
+            .map(|root| root.join("settings.json"))
+            .map(|path| clean_path_display(&path))
+            .unwrap_or_else(|| "settings.json".into());
+        let body_height = (ctx.content_rect().height() - 280.0).clamp(90.0, 430.0);
+        let mut clicked_section = None;
+        let mut clicked_row = None;
+        let modal = centered_modal("glyph-settings", 1.0);
+        modal
+            .backdrop_color(faded_backdrop(&theme, 170.0, 1.0))
+            .frame(theme.modal_frame())
+            .show(ctx, |ui| {
+                let screen = ctx.content_rect();
+                ui.set_width(700.0_f32.min(screen.width() - 40.0));
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Settings")
+                            .font(theme.font_id())
+                            .color(theme.fg),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new("glyph")
+                                .font(egui::FontId::monospace(11.0))
+                                .color(theme.muted),
+                        );
+                    });
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    for (section_value, label) in [
+                        (SettingsSection::Editor, "Editor"),
+                        (SettingsSection::Appearance, "Appearance"),
+                        (SettingsSection::Keys, "Keys"),
+                    ] {
+                        if ui
+                            .selectable_label(
+                                section == section_value,
+                                egui::RichText::new(label).color(if section == section_value {
+                                    theme.accent
+                                } else {
+                                    theme.muted
+                                }),
+                            )
+                            .clicked()
+                        {
+                            clicked_section = Some(section_value);
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+
+                if let Some(action) = capturing {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Press a new shortcut for {}. Esc cancels, Backspace resets.",
+                            action.label()
+                        ))
+                        .font(egui::FontId::monospace(12.0))
+                        .color(theme.accent),
+                    );
+                    ui.add_space(6.0);
+                }
+
+                let count = match section {
+                    SettingsSection::Editor => 3,
+                    SettingsSection::Appearance => 3,
+                    SettingsSection::Keys => ACTIONS.len(),
+                };
+                egui::ScrollArea::vertical()
+                    .max_height(body_height)
+                    .show_rows(ui, row_h, count, |ui, range| {
+                        for index in range {
+                            let (label, value) = match section {
+                                SettingsSection::Editor => match index {
+                                    0 => (
+                                        "Auto-close HTML/XML/JSX tags".to_string(),
+                                        if auto_close { "On" } else { "Off" }.to_string(),
+                                    ),
+                                    1 => (
+                                        "Auto-pair brackets and quotes".to_string(),
+                                        if auto_pairs { "On" } else { "Off" }.to_string(),
+                                    ),
+                                    _ => ("Word wrap".to_string(), word_wrap.to_string()),
+                                },
+                                SettingsSection::Appearance => match index {
+                                    0 => ("Theme".to_string(), self.theme.name.label().to_string()),
+                                    1 => (
+                                        "Type size".to_string(),
+                                        format!("{font_label} ({:.0})", self.theme.font_size),
+                                    ),
+                                    _ => (
+                                        "Reveal settings.json in Explorer".to_string(),
+                                        "open".to_string(),
+                                    ),
+                                },
+                                SettingsSection::Keys => {
+                                    let action = ACTIONS[index];
+                                    (
+                                        action.label().to_string(),
+                                        self.keybindings.get(action).label(),
+                                    )
+                                }
+                            };
+                            let mut job = egui::text::LayoutJob::default();
+                            job.append(
+                                &label,
+                                0.0,
+                                egui::text::TextFormat::simple(theme.font_id(), theme.fg),
+                            );
+                            let response = finder_result_row(
+                                ui,
+                                job,
+                                Some(&value),
+                                index == selected,
+                                row_h,
+                                &theme,
+                                accent_soft,
+                            );
+                            if response.clicked() {
+                                clicked_row = Some(index);
+                            }
+                            if index == selected && scroll_to_selected {
+                                response.scroll_to_me(Some(egui::Align::Center));
+                            }
+                        }
+                    });
+
+                if let Some(note) = &notice {
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(note)
+                            .font(egui::FontId::monospace(11.0))
+                            .color(theme.muted),
+                    );
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    key_hint(ui, &theme, "tab", "section");
+                    key_hint(ui, &theme, "↑↓", "select");
+                    key_hint(ui, &theme, "↵", "change");
+                    key_hint(ui, &theme, "esc", "close");
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(settings_path)
+                        .font(egui::FontId::monospace(10.0))
+                        .color(theme.muted),
+                );
+            });
+
+        self.settings_ui.scroll_to_selected = false;
+        if let Some(section) = clicked_section {
+            self.settings_ui.section = section;
+            self.settings_ui.selected = 0;
+        }
+        if let Some(index) = clicked_row {
+            self.settings_ui.selected = index;
+            self.activate_settings_row(ctx);
+        }
+    }
+
+    fn selected_text_single_line(&self) -> Option<String> {
+        let (a, b) = self.editor.cursor.range();
+        if b <= a {
+            return None;
+        }
+        let text = self.buffer.slice(a, b);
+        if text.contains('\n') || text.chars().count() > 200 {
+            None
+        } else {
+            Some(text)
+        }
+    }
+
+    fn open_find(&mut self) {
+        let selected = self.selected_text_single_line();
+        self.search.open_find();
+        if let Some(selected) = selected {
+            self.search.query = selected;
+        }
+    }
+
+    fn open_replace(&mut self) {
+        let selected = self.selected_text_single_line();
+        self.search.open_replace();
+        if let Some(selected) = selected {
+            self.search.query = selected;
+        }
+    }
+
     /// Ctrl+P opens files in the workspace; Ctrl+O searches the whole PC;
     /// Ctrl+R lists recent workspaces.
     fn open_finder(&mut self, mode: FinderMode) {
@@ -1394,6 +2215,7 @@ impl Glyph {
         self.palette.open = false;
         self.save_as.open = false;
         self.file_op.open = false;
+        self.settings_ui.open = false;
         self.search.close_all();
         self.finder.mode = mode;
         self.finder.open = true;
@@ -3220,7 +4042,13 @@ impl Glyph {
     /// one worker queue: the older snapshot is guaranteed to land before this
     /// one, so an explicit flush can never be overwritten by a stale autosave.
     fn flush_save(&mut self) {
-        if !self.buffer.dirty() {
+        if !self.buffer.dirty() || self.external_conflict.is_some() {
+            return;
+        }
+        // Never overwrite a file another process changed while this buffer
+        // was dirty. A clean buffer may reload instead.
+        self.check_disk_change();
+        if self.external_conflict.is_some() {
             return;
         }
         let Some(path) = self.ensure_save_path() else {
@@ -3235,7 +4063,11 @@ impl Glyph {
     /// Debounced background save. The rope snapshot is O(1); the disk write
     /// happens off the UI thread.
     fn autosave(&mut self) {
-        if !self.buffer.dirty() {
+        if !self.buffer.dirty() || self.external_conflict.is_some() {
+            return;
+        }
+        self.check_disk_change();
+        if self.external_conflict.is_some() {
             return;
         }
         let Some(path) = self.ensure_save_path() else {
@@ -3249,6 +4081,7 @@ impl Glyph {
     fn enqueue_save(&mut self, path: PathBuf) -> u64 {
         self.save_seq += 1;
         self.save_rev = self.buffer.revision();
+        self.save_pending = true;
         let rev = self.save_seq;
         self.save_worker
             .save(path, self.buffer.rope_snapshot(), rev);
@@ -3298,7 +4131,12 @@ impl Glyph {
     }
 
     fn quit(&mut self, ctx: &egui::Context) {
-        self.flush_save();
+        if self.buffer.dirty() {
+            self.flush_save();
+            if self.buffer.dirty() {
+                return;
+            }
+        }
         save_session(self);
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
@@ -3687,6 +4525,10 @@ impl Glyph {
     /// Ctrl+Shift+E: run the on-demand check for the current file. Never
     /// automatic, never intrusive — just a transient list of problems.
     fn check_current_file(&mut self) {
+        if self.problems.open || self.problems.checking {
+            self.close_problems();
+            return;
+        }
         let Some(path) = self.buffer.path().map(Path::to_path_buf) else {
             self.problems = ProblemsState {
                 open: true,
@@ -3726,6 +4568,134 @@ impl Glyph {
             custom,
             seq,
         });
+    }
+
+    fn check_disk_change(&mut self) {
+        if self.external_conflict.is_some() || self.save_pending {
+            return;
+        }
+        let Some(path) = self.buffer.path().map(Path::to_path_buf) else {
+            return;
+        };
+        let Some(stamp) = disk_stamp_of(&path) else {
+            return;
+        };
+        let Some(known) = self.disk_stamp else {
+            self.disk_stamp = Some(stamp);
+            return;
+        };
+        if known == stamp {
+            return;
+        }
+        if self.buffer.dirty() {
+            self.external_conflict = Some(ExternalConflict { path });
+            self.close_problems();
+            self.close_lsp();
+        } else {
+            self.reload_current_from_disk();
+        }
+    }
+
+    fn reload_current_from_disk(&mut self) {
+        let Some(path) = self.buffer.path().map(Path::to_path_buf) else {
+            return;
+        };
+        let caret = self.editor.cursor_head();
+        match Buffer::open(&path) {
+            Ok(buffer) => {
+                self.buffer = buffer;
+                self.editor.clear_extra_cursors();
+                self.editor.goto_char(caret.min(self.buffer.len_chars()));
+                self.save_seq += 1;
+                self.save_rev = self.buffer.revision();
+                self.save_pending = false;
+                self.disk_stamp = disk_stamp_of(&path);
+                self.dirty_at = None;
+                self.last_edit = None;
+                self.highlight.invalidate();
+                editor::clear_galleys(&mut self.editor);
+                self.find_cache = None;
+                self.close_problems();
+                self.close_lsp();
+                self.external_conflict = None;
+                self.error = None;
+                self.request_highlight(true);
+                save_session(self);
+            }
+            Err(error) => {
+                self.error = Some(format!(
+                    "couldn't reload {}: {error}",
+                    clean_path_display(&path)
+                ));
+                self.external_conflict = None;
+            }
+        }
+    }
+
+    fn keep_current_version(&mut self) {
+        let Some(path) = self.external_conflict.take().map(|conflict| conflict.path) else {
+            return;
+        };
+        self.disk_stamp = disk_stamp_of(&path);
+        self.dirty_at = Some(Instant::now());
+    }
+
+    fn update_external_conflict(&mut self, ui: &mut egui::Ui) {
+        if self.external_conflict.is_none() {
+            return;
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+            || ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::K))
+        {
+            self.keep_current_version();
+            return;
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::R)) {
+            self.reload_current_from_disk();
+        }
+    }
+
+    #[allow(deprecated)]
+    fn show_external_conflict(&mut self, ctx: &egui::Context) {
+        let Some(conflict) = &self.external_conflict else {
+            return;
+        };
+        let theme = self.theme.clone();
+        let name = conflict
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| conflict.path.display().to_string());
+        top_right_modal("glyph-disk-conflict", 1.0)
+            .backdrop_color(faded_backdrop(&theme, 90.0, 1.0))
+            .frame(theme.modal_frame())
+            .show(ctx, |ui| {
+                ui.set_width(440.0);
+                ui.label(
+                    egui::RichText::new("File changed on disk")
+                        .small()
+                        .color(theme.muted),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(name)
+                        .font(theme.font_id())
+                        .color(theme.fg),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new("Reload the file, or keep the version in glyph?")
+                        .font(egui::FontId::monospace(12.0))
+                        .color(theme.muted),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    key_hint(ui, &theme, "R", "reload");
+                    key_hint(ui, &theme, "K", "keep mine");
+                    key_hint(ui, &theme, "esc", "keep mine");
+                });
+            });
     }
 
     fn close_problems(&mut self) {
@@ -4069,6 +5039,7 @@ impl Glyph {
                         detail: Some(location.path.display().to_string()),
                         location: Some(location),
                         insert: None,
+                        edit_range: None,
                     })
                     .collect();
                 self.lsp_ui.selected = 0;
@@ -4091,6 +5062,7 @@ impl Glyph {
                         detail: item.detail,
                         location: None,
                         insert: Some(item.insert),
+                        edit_range: item.edit_range,
                     })
                     .collect();
                 self.lsp_ui.selected = 0;
@@ -4133,15 +5105,15 @@ impl Glyph {
         let Some(item) = self.lsp_ui.items.get(index).cloned() else {
             return;
         };
-        if let Some(insert) = item.insert {
-            self.insert_lsp_completion(&insert);
+        if item.insert.is_some() {
+            self.insert_lsp_completion(&item);
         } else if let Some(location) = item.location {
             self.close_lsp();
             self.open_lsp_location(&location);
         }
     }
 
-    fn insert_lsp_completion(&mut self, insert: &str) {
+    fn insert_lsp_completion(&mut self, item: &LspListItem) {
         let Some(context) = self.lsp_ui.context.clone() else {
             self.close_lsp();
             return;
@@ -4150,9 +5122,36 @@ impl Glyph {
             self.close_lsp();
             return;
         }
+        let Some(insert) = item.insert.as_deref() else {
+            self.close_lsp();
+            return;
+        };
         let len = self.buffer.len_chars();
-        let start = context.range.0.min(len);
-        let end = context.range.1.min(len).max(start);
+        let (mut start, mut end) = if let Some((edit_start, edit_end)) = item.edit_range {
+            (
+                lsp::char_for(&self.buffer, edit_start),
+                lsp::char_for(&self.buffer, edit_end),
+            )
+        } else if context.range.1 > context.range.0 {
+            context.range
+        } else {
+            let caret = context.range.1.min(len);
+            let mut word_start = caret;
+            while word_start > 0 {
+                let previous = self.buffer.char_at(word_start - 1);
+                if previous.is_some_and(|ch| ch.is_alphanumeric() || ch == '_' || ch == '$') {
+                    word_start -= 1;
+                } else {
+                    break;
+                }
+            }
+            (word_start, caret)
+        };
+        if start > end {
+            std::mem::swap(&mut start, &mut end);
+        }
+        start = start.min(len);
+        end = end.min(len).max(start);
         self.buffer.edit(start, end, insert);
         self.save_seq += 1;
         self.highlight.invalidate();
@@ -4488,6 +5487,7 @@ impl Glyph {
         self.save_as.open = false;
         self.close_problems();
         self.close_lsp();
+        self.settings_ui.open = false;
         if self.terminal.as_ref().is_some_and(TerminalState::exited) {
             self.terminal = None;
         }
@@ -4522,6 +5522,7 @@ impl Glyph {
         self.finder.open = false;
         self.save_as.open = false;
         self.close_problems();
+        self.settings_ui.open = false;
         self.terminal = None;
         self.spawn_terminal(ctx);
         self.terminal_open = self.terminal.is_some();
@@ -4535,6 +5536,7 @@ impl Glyph {
         self.finder.open = false;
         self.save_as.open = false;
         self.close_problems();
+        self.settings_ui.open = false;
         let cwd = self
             .buffer
             .path()
@@ -4637,11 +5639,13 @@ impl Glyph {
 
     /// Apply a completed write: path, clean state, recents, session.
     fn finish_save(&mut self, path: PathBuf, result: std::io::Result<()>) {
+        self.save_pending = false;
         match result {
             Ok(()) => {
                 let path = path.canonicalize().unwrap_or(path);
                 self.buffer.set_path(Some(path.clone()));
                 self.buffer.set_clean();
+                self.disk_stamp = disk_stamp_of(&path);
                 self.error = None;
                 self.global_index.ensure_file(&path);
                 self.finder_cache = None;
@@ -5059,6 +6063,72 @@ impl Glyph {
     }
 
     #[cfg(test)]
+    pub(crate) fn settings_open_for_test(&self) -> bool {
+        self.settings_ui.open
+    }
+
+    #[cfg(test)]
+    pub(crate) fn auto_close_tags_for_test(&self) -> bool {
+        self.auto_close_tags
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_key_capture_for_test(&mut self, action_id: &str) -> bool {
+        let Some((index, action)) = ACTIONS
+            .iter()
+            .enumerate()
+            .find(|(_, action)| action.id() == action_id)
+            .map(|(index, action)| (index, *action))
+        else {
+            return false;
+        };
+        self.settings_ui.open = true;
+        self.settings_ui.section = SettingsSection::Keys;
+        self.settings_ui.selected = index;
+        self.settings_ui.scroll_to_selected = true;
+        self.settings_ui.capturing = Some(action);
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn keybinding_label_for_test(&self, action_id: &str) -> Option<String> {
+        ACTIONS
+            .iter()
+            .find(|action| action.id() == action_id)
+            .map(|action| self.keybindings.get(*action).label())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_selection_for_test(&mut self, anchor: usize, head: usize) {
+        self.editor.select_range(anchor, head);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn find_query_for_test(&self) -> String {
+        self.search.query.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn search_open_for_test(&self) -> bool {
+        self.search.any_open()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn check_disk_for_test(&mut self) {
+        self.check_disk_change();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn external_conflict_open(&self) -> bool {
+        self.external_conflict.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reload_disk_for_test(&mut self) {
+        self.reload_current_from_disk();
+    }
+
+    #[cfg(test)]
     pub(crate) fn lsp_overlay_open(&self) -> bool {
         self.lsp_ui.open
     }
@@ -5090,6 +6160,7 @@ impl Glyph {
                     detail: None,
                     location: None,
                     insert: Some((*insert).to_string()),
+                    edit_range: None,
                 })
                 .collect(),
             focus: false,
@@ -5216,10 +6287,19 @@ impl Glyph {
 
 impl eframe::App for Glyph {
     fn ui(&mut self, ui: &mut eframe::egui::Ui, _frame: &mut eframe::Frame) {
+        // Capturing a shortcut must swallow keys before every global shortcut
+        // gets a chance to run.
+        self.capture_settings_key(ui);
+        if self.keybindings.consume(ui, Action::Settings) {
+            if self.settings_ui.open {
+                self.settings_ui.open = false;
+            } else {
+                self.open_settings();
+            }
+        }
         // The terminal owns the keyboard while focused; only its toggle is
-        // global. Input is consumed here, before every app shortcut.
-        // Ctrl+T opens/closes it; Ctrl+` remains an alias.
-        if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::T))
+        // global. Ctrl+` remains a permanent alias.
+        if self.keybindings.consume(ui, Action::Terminal)
             || ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Backtick))
         {
             self.toggle_terminal(ui.ctx());
@@ -5287,129 +6367,100 @@ impl eframe::App for Glyph {
         if zoom_out {
             self.step_font(ui.ctx(), false);
         }
-        if ui.input_mut(|i| {
-            i.consume_key(
-                Modifiers {
-                    ctrl: true,
-                    shift: true,
-                    ..Modifiers::NONE
-                },
-                Key::D,
-            )
-        }) {
+        if self.keybindings.consume(ui, Action::Theme) {
             self.toggle_theme(ui.ctx());
         }
 
         // Search overlay shortcuts: consumed so the editor never sees them.
-        // Any overlay replaces any other (including the file switcher).
         // Specific combos first: consume_key matches modifiers logically,
-        // so Ctrl+Shift+F must be tested before Ctrl+F.
-        let modifiers = ui.input(|i| i.modifiers);
-        let shift_ctrl = Modifiers {
-            ctrl: true,
-            shift: true,
-            ..Modifiers::NONE
-        };
-        if modifiers.ctrl && modifiers.shift {
-            if ui.input_mut(|i| i.consume_key(shift_ctrl, Key::F)) {
-                self.finder.open = false;
-                self.search.open_ws();
-            }
-        } else if modifiers.ctrl && !modifiers.shift {
-            if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::F)) {
-                self.finder.open = false;
-                self.search.open_find();
-            }
-            if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::H)) {
-                self.finder.open = false;
-                self.search.open_replace();
-            }
-            if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::G)) {
-                self.finder.open = false;
-                self.search.open_goto();
-            }
+        // so workspace search must be tested before find.
+        if self.keybindings.consume(ui, Action::WorkspaceSearch) {
+            self.finder.open = false;
+            self.search.open_ws();
+        }
+        if self.keybindings.consume(ui, Action::Find) {
+            self.finder.open = false;
+            self.open_find();
+        }
+        if self.keybindings.consume(ui, Action::Replace) {
+            self.finder.open = false;
+            self.open_replace();
+        }
+        if self.keybindings.consume(ui, Action::Goto) {
+            self.finder.open = false;
+            self.search.open_goto();
         }
         // Language help is strictly on demand: no server starts until one of
         // these commands is used. Shift+F12 must be checked before F12.
         if !self.any_overlay_open() && !self.terminal_focus {
-            let shift_only = Modifiers {
-                shift: true,
-                ..Modifiers::NONE
-            };
-            if ui.input_mut(|i| i.consume_key(shift_only, Key::F12)) {
+            if self.keybindings.consume(ui, Action::References) {
                 self.start_lsp_request(RequestKind::References);
-            } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F12)) {
+            } else if self.keybindings.consume(ui, Action::Definition) {
                 self.start_lsp_request(RequestKind::Definition);
             }
-            if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::K)) {
+            if self.keybindings.consume(ui, Action::Hover) {
                 self.start_lsp_request(RequestKind::Hover);
             }
-            if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Space)) {
+            if self.keybindings.consume(ui, Action::Completion) {
                 self.start_lsp_request(RequestKind::Completion);
             }
         }
         // Ctrl+O is the workspace picker; Ctrl+P searches the project's files.
         // Ctrl+Shift+O stays as an alias for the picker.
-        if ui.input_mut(|i| i.consume_key(shift_ctrl, Key::E)) {
+        if self.keybindings.consume(ui, Action::Check) {
             self.check_current_file();
         }
-        if ui.input_mut(|i| i.consume_key(shift_ctrl, Key::O)) {
-            self.open_finder(FinderMode::Global);
-        } else if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::O)) {
-            self.open_finder(FinderMode::Global);
-        }
-        // App-level shortcuts (the editor ignores them via the ctrl guard).
-        if !self.any_overlay_open()
-            && ui.input_mut(|i| {
+        if self.keybindings.consume(ui, Action::OpenAnywhere)
+            || ui.input_mut(|i| {
                 i.consume_key(
                     Modifiers {
-                        alt: true,
+                        ctrl: true,
+                        shift: true,
                         ..Modifiers::NONE
                     },
-                    Key::Z,
+                    Key::O,
                 )
             })
         {
+            self.open_finder(FinderMode::Global);
+        }
+        // App-level shortcuts (the editor ignores them via the ctrl guard).
+        if !self.any_overlay_open() && self.keybindings.consume(ui, Action::WordWrap) {
             self.toggle_word_wrap();
         }
-        if ui.input_mut(|i| i.consume_key(shift_ctrl, Key::S)) {
+        if self.keybindings.consume(ui, Action::SaveAs) {
             self.open_save_as();
-        } else if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::S)) {
+        } else if self.keybindings.consume(ui, Action::Save) {
             self.flush_save();
         }
         if !self.any_overlay_open() {
-            if ui.input_mut(|i| i.consume_key(shift_ctrl, Key::N)) {
+            if self.keybindings.consume(ui, Action::NewFolder) {
                 self.open_file_op(FileOpKind::NewFolder);
-            } else if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::N)) {
+            } else if self.keybindings.consume(ui, Action::NewFile) {
                 self.open_file_op(FileOpKind::NewFile);
             }
-            if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F2)) {
+            if self.keybindings.consume(ui, Action::Rename) {
                 self.open_file_op(FileOpKind::Rename);
             }
         }
-        if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Q)) {
+        if self.keybindings.consume(ui, Action::Quit) {
             self.quit(ui.ctx());
+        }
+        // Palette before project files so Ctrl+Shift+P is never swallowed by
+        // the shorter Ctrl+P binding.
+        if self.keybindings.consume(ui, Action::Palette) {
+            self.open_palette();
         }
         if !self.search.any_open()
             && !self.palette.open
             && !self.save_as.open
             && !ui.input(|i| i.modifiers.shift)
-            && ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::P))
+            && self.keybindings.consume(ui, Action::ProjectFiles)
         {
             self.open_finder(FinderMode::Files);
         }
-        if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::R)) {
+        if self.keybindings.consume(ui, Action::Recent) {
             self.open_finder(FinderMode::Recent);
-        }
-        // Command palette: checked before the lenient Ctrl+P arm so
-        // Ctrl+Shift+P is never swallowed by it.
-        {
-            let mods = ui.input(|i| i.modifiers);
-            if mods.ctrl && mods.shift {
-                if ui.input_mut(|i| i.consume_key(shift_ctrl, Key::P)) {
-                    self.open_palette();
-                }
-            }
         }
 
         // Workspace search debounce: (re)run once typing pauses.
@@ -5518,6 +6569,8 @@ impl eframe::App for Glyph {
         self.update_finder(ui);
         self.update_problems(ui);
         self.update_lsp(ui);
+        self.update_external_conflict(ui);
+        self.update_settings(ui);
         self.update_file_op(ui);
         self.update_save_as(ui);
 
@@ -5561,6 +6614,13 @@ impl eframe::App for Glyph {
         // Leaving the window saves immediately — alt-tab right after typing
         // must not leave the last sentence in memory.
         let focused = ui.input(|i| i.focused);
+        if focused && !self.was_focused {
+            self.check_disk_change();
+            self.last_disk_check = Instant::now();
+        } else if focused && self.last_disk_check.elapsed() >= Duration::from_secs(1) {
+            self.last_disk_check = Instant::now();
+            self.check_disk_change();
+        }
         if !focused && self.was_focused {
             self.flush_save();
         }
@@ -5581,6 +6641,9 @@ impl eframe::App for Glyph {
             self.dirty_at = None;
         }
         for (rev, path, result) in self.save_worker.poll() {
+            if rev == self.save_seq {
+                self.save_pending = false;
+            }
             match result {
                 Ok(())
                     if rev == self.save_seq
@@ -5588,6 +6651,7 @@ impl eframe::App for Glyph {
                         && self.buffer.path() == Some(path.as_path()) =>
                 {
                     self.buffer.set_clean();
+                    self.disk_stamp = disk_stamp_of(&path);
                     save_session(self);
                 }
                 Ok(()) => {}
@@ -5616,14 +6680,23 @@ impl eframe::App for Glyph {
         self.show_finder(ui.ctx());
         self.show_problems(ui.ctx());
         self.show_lsp(ui.ctx());
+        self.show_external_conflict(ui.ctx());
+        self.show_settings(ui.ctx());
         self.show_file_op(ui.ctx());
         self.show_save_as(ui.ctx());
         self.show_drop_overlay(ui.ctx());
         self.window_edge_resize(ui.ctx());
 
-        // Alt+F4 / taskbar close: never lose the last keystrokes.
+        // Alt+F4 / taskbar close: never lose the last keystrokes, and never
+        // silently overwrite a file another process changed.
         if ui.ctx().input(|i| i.viewport().close_requested()) {
-            self.flush_save();
+            if self.buffer.dirty() {
+                self.flush_save();
+                if self.buffer.dirty() {
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                }
+            }
         }
 
         // Errors float bottom-right, quiet.
@@ -5640,6 +6713,14 @@ impl eframe::App for Glyph {
                 });
         }
     }
+}
+
+fn disk_stamp_of(path: &Path) -> Option<DiskStamp> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some(DiskStamp {
+        modified: metadata.modified().ok(),
+        len: metadata.len(),
+    })
 }
 
 fn lsp_location_label(location: &LspLocation) -> String {
@@ -5750,6 +6831,9 @@ fn save_settings(app: &Glyph) {
         terminal_shell: app.terminal_shell.clone(),
         terminal_height: app.terminal_height,
         word_wrap: app.word_wrap_setting,
+        auto_close_tags: app.auto_close_tags,
+        auto_pairs: app.auto_pairs,
+        keybindings: app.keybindings.to_settings(),
     };
     if std::fs::create_dir_all(&root).is_err() {
         return;

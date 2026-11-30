@@ -130,6 +130,7 @@ fn style_of_capture(name: &str) -> Style {
         "number" => Style::Number,
         "function" => Style::Function,
         "type" | "constructor" => Style::Type,
+        "tag" => Style::Function,
         "constant" | "builtin" => Style::Constant,
         "property" | "attribute" => Style::Property,
         _ => Style::Normal,
@@ -300,6 +301,20 @@ mod tests {
         let chars: Vec<char> = text.chars().collect();
         let sliced: String = chars[s.start..s.end].iter().collect();
         assert_eq!(sliced, "'héllo'");
+    }
+
+    #[test]
+    fn html_tag_names_are_colored() {
+        let mut e = HighlightEngine::new();
+        let spans = e
+            .highlight(Lang::Html, "<head></head>\n")
+            .expect("html spans");
+        assert!(
+            spans
+                .iter()
+                .any(|span| span.style == Style::Function && span.start == 1 && span.end == 5),
+            "tag name should get the type color: {spans:?}"
+        );
     }
 
     #[test]
