@@ -13,6 +13,10 @@ jobs:
         with:
           components: rustfmt
       - uses: Swatinem/rust-cache@v2
+      - name: Software Vulkan (the UI tests need a wgpu adapter)
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y mesa-vulkan-drivers libvulkan1
       - name: Format
         run: cargo fmt --all -- --check
       - name: Test

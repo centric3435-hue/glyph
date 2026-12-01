@@ -1218,6 +1218,9 @@ mod tests {
     fn verbatim_windows_paths_become_file_uris() {
         let uri = uri_for_path(Path::new(r"\\?\C:\work\main.py"));
         assert_eq!(uri, "file:///C:/work/main.py");
+        // Turning the URI back into a PathBuf only means anything on Windows:
+        // on Unix the whole "C:\work\main.py" string is a single filename.
+        #[cfg(windows)]
         assert_eq!(
             path_for_uri(&uri).unwrap(),
             PathBuf::from(r"C:\work\main.py")

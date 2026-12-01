@@ -1423,6 +1423,29 @@ fn clean_path_display(path: &Path) -> String {
         .unwrap_or(text)
 }
 
+/// Whether `file` lives inside `project`, ignoring the differences in form
+/// that the same directory can pick up on the way through the app: Windows'
+/// canonical `\\?\` prefix, separator direction and letter case. The global
+/// index normalises paths on insert while the project list holds whatever
+/// `canonicalize` returned (and falls back to the raw path if it ever fails),
+/// so a plain `starts_with` silently misses and adoption falls back to the
+/// file's own folder.
+fn same_tree(project: &Path, file: &Path) -> bool {
+    #[cfg(windows)]
+    fn canonical_form(path: &Path) -> PathBuf {
+        // Verbatim paths reject `/`, so normalise separators before stripping
+        // the prefix. Windows paths are case-insensitive.
+        let text = path.to_string_lossy().replace('/', "\\");
+        let text = text.strip_prefix(r"\\?\").unwrap_or(&text).to_string();
+        PathBuf::from(text.to_ascii_lowercase())
+    }
+    #[cfg(not(windows))]
+    fn canonical_form(path: &Path) -> PathBuf {
+        path.to_path_buf()
+    }
+    canonical_form(file).starts_with(canonical_form(project))
+}
+
 fn default_word_wrap(path: &Path) -> bool {
     matches!(
         path.extension()
@@ -2297,13 +2320,13 @@ impl Glyph {
     /// The project root that owns `file`, preferring the current workspace.
     fn nearest_project_root(&self, file: &Path) -> Option<PathBuf> {
         if let Some(workspace) = &self.workspace_root {
-            if file.starts_with(workspace) {
+            if same_tree(workspace, file) {
                 return Some(workspace.clone());
             }
         }
         self.projects
             .iter()
-            .filter(|project| file.starts_with(project))
+            .filter(|project| same_tree(project, file))
             .max_by_key(|project| project.components().count())
             .cloned()
             .or_else(|| file.parent().map(Path::to_path_buf))
@@ -2315,7 +2338,7 @@ impl Glyph {
         let already_here = self
             .workspace_root
             .as_ref()
-            .is_some_and(|workspace| path.starts_with(workspace));
+            .is_some_and(|workspace| same_tree(workspace, &path));
         if !already_here {
             if let Some(root) = self.nearest_project_root(&path) {
                 self.set_workspace_no_open(root);
@@ -6946,5 +6969,36 @@ fn persist_recent_in(settings_dir: Option<&Path>, recent: &[RecentEntry]) {
     }
     if let Ok(json) = serde_json::to_string_pretty(recent) {
         let _ = fs::save_atomic(&root.join("recent.json"), &json);
+    }
+}
+
+#[cfg(test)]
+mod same_tree_tests {
+    use super::same_tree;
+    use std::path::Path;
+
+    #[test]
+    fn matching_is_component_wise_not_textual() {
+        assert!(same_tree(
+            Path::new("/work/project"),
+            Path::new("/work/project/src/main.py")
+        ));
+        assert!(!same_tree(
+            Path::new("/work/project"),
+            Path::new("/work/projector/main.py")
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn verbatim_and_plain_forms_are_the_same_tree() {
+        assert!(same_tree(
+            Path::new(r"\\?\C:\work\project"),
+            Path::new(r"C:\work\project\src\main.py")
+        ));
+        assert!(same_tree(
+            Path::new(r"c:\WORK\project"),
+            Path::new(r"\\?\C:\work\Project\src\main.py")
+        ));
     }
 }
