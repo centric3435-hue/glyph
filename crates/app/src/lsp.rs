@@ -1022,6 +1022,9 @@ mod tests {
         match normalize_response(RequestKind::Definition, &value) {
             LspResult::Locations(locations) => {
                 assert_eq!(locations.len(), 1);
+                // A Windows URI only turns into a Windows path on Windows; on
+                // Unix the whole string stays one filename component.
+                #[cfg(windows)]
                 assert_eq!(locations[0].path, PathBuf::from(r"C:\work\main.py"));
                 assert_eq!(locations[0].start.line, 4);
                 assert_eq!(locations[0].start.character, 4);

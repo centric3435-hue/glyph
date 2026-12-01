@@ -6228,6 +6228,10 @@ impl Glyph {
         self.finder_cache = None;
     }
 
+    pub(crate) fn projects_for_test(&self) -> &[PathBuf] {
+        &self.projects
+    }
+
     pub(crate) fn set_global_index_for_test(&mut self, paths: Vec<PathBuf>) {
         self.global_index = GlobalIndex::from_paths(paths);
         self.finder_cache = None;

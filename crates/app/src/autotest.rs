@@ -1639,7 +1639,8 @@ fn global_finder_finds_files_anywhere_and_adopts_the_project() {
             .canonicalize()
             .unwrap(),
         project.canonicalize().unwrap(),
-        "opening globally adopted the project root"
+        "opening globally adopted the project root; known projects were {:?}",
+        h.state().projects_for_test()
     );
 }
 
