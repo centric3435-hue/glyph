@@ -442,17 +442,18 @@ impl Theme {
 
 static FONT_BYTES: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
 
+/// The font is compiled into the binary rather than read from disk, so a
+/// downloaded release looks identical to a development build no matter which
+/// directory it is launched from.
 fn cached_font_bytes() -> Option<&'static Vec<u8>> {
     FONT_BYTES
         .get_or_init(|| {
-            let candidates = [
-                "assets/fonts/JetBrainsMono-Regular.ttf".to_string(),
-                format!(
-                    "{}/../../assets/fonts/JetBrainsMono-Regular.ttf",
-                    env!("CARGO_MANIFEST_DIR")
-                ),
-            ];
-            candidates.iter().find_map(|p| std::fs::read(p).ok())
+            let embedded: &[u8] = include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf");
+            if embedded.is_empty() {
+                None
+            } else {
+                Some(embedded.to_vec())
+            }
         })
         .as_ref()
 }
