@@ -1,3 +1,6 @@
 /target
 
 dist/
+
+# Internal engineering notes, not part of the published project.
+agent.txt

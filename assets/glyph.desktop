@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=glyph
+GenericName=Code Editor
+Comment=A minimal, keyboard-first code editor
+Exec=glyph %F
+Icon=glyph
+Terminal=false
+Categories=Development;TextEditor;
+Keywords=editor;code;text;ide;
+StartupNotify=true
+StartupWMClass=glyph
+MimeType=text/plain;

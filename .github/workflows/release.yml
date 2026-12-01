@@ -1,0 +1,70 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release
+      - name: Package
+        run: |
+          set -euo pipefail
+          staging=glyph-linux-x86_64
+          mkdir -p "$staging"
+          cp target/release/glyph-app "$staging/glyph"
+          cp scripts/install.sh "$staging/install.sh"
+          cp assets/glyph.desktop "$staging/glyph.desktop"
+          cp assets/icon.png "$staging/glyph.png"
+          chmod +x "$staging/glyph" "$staging/install.sh"
+          tar czf "$staging.tar.gz" "$staging"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: glyph-linux-x86_64.tar.gz
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target\release\glyph-app.exe dist\glyph.exe
+          Copy-Item assets\icon.png dist\glyph.png
+          Compress-Archive -Path dist\glyph.exe, dist\glyph.png -DestinationPath glyph-windows-x86_64.zip -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: glyph-windows-x86_64.zip
+
+  publish:
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" artifacts/* \
+            --title "glyph ${GITHUB_REF_NAME}" \
+            --generate-notes
