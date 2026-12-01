@@ -1430,19 +1430,26 @@ fn clean_path_display(path: &Path) -> String {
 /// `canonicalize` returned (and falls back to the raw path if it ever fails),
 /// so a plain `starts_with` silently misses and adoption falls back to the
 /// file's own folder.
-fn same_tree(project: &Path, file: &Path) -> bool {
+/// One spelling of a path, so `starts_with` compares directories rather than
+/// text. `canonicalize` resolves 8.3 short names (`RUNNER~1`) and junctions
+/// that the two sides may have picked up from different sources; on Windows
+/// the verbatim prefix, separator direction and case are folded as well.
+/// Falling back to the input keeps this usable for paths that have gone away.
+fn canonical_form(path: &Path) -> PathBuf {
+    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     #[cfg(windows)]
-    fn canonical_form(path: &Path) -> PathBuf {
-        // Verbatim paths reject `/`, so normalise separators before stripping
-        // the prefix. Windows paths are case-insensitive.
-        let text = path.to_string_lossy().replace('/', "\\");
+    {
+        let text = resolved.to_string_lossy().replace('/', "\\");
         let text = text.strip_prefix(r"\\?\").unwrap_or(&text).to_string();
         PathBuf::from(text.to_ascii_lowercase())
     }
     #[cfg(not(windows))]
-    fn canonical_form(path: &Path) -> PathBuf {
-        path.to_path_buf()
+    {
+        resolved
     }
+}
+
+fn same_tree(project: &Path, file: &Path) -> bool {
     canonical_form(file).starts_with(canonical_form(project))
 }
 
@@ -2319,17 +2326,6 @@ impl Glyph {
 
     /// The project root that owns `file`, preferring the current workspace.
     fn nearest_project_root(&self, file: &Path) -> Option<PathBuf> {
-        #[cfg(test)]
-        eprintln!(
-            "TRACE adopt file={:?} workspace={:?} projects={:?} matches={:?}",
-            file,
-            self.workspace_root,
-            self.projects,
-            self.projects
-                .iter()
-                .map(|project| (project.clone(), same_tree(project, file)))
-                .collect::<Vec<_>>()
-        );
         if let Some(workspace) = &self.workspace_root {
             if same_tree(workspace, file) {
                 return Some(workspace.clone());
