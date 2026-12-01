@@ -2319,6 +2319,17 @@ impl Glyph {
 
     /// The project root that owns `file`, preferring the current workspace.
     fn nearest_project_root(&self, file: &Path) -> Option<PathBuf> {
+        #[cfg(test)]
+        eprintln!(
+            "TRACE adopt file={:?} workspace={:?} projects={:?} matches={:?}",
+            file,
+            self.workspace_root,
+            self.projects,
+            self.projects
+                .iter()
+                .map(|project| (project.clone(), same_tree(project, file)))
+                .collect::<Vec<_>>()
+        );
         if let Some(workspace) = &self.workspace_root {
             if same_tree(workspace, file) {
                 return Some(workspace.clone());

@@ -527,10 +527,12 @@ mod tests {
 
     #[test]
     fn name_search_ranks_exact_then_prefix_then_contains() {
+        // Built with join so the separators match the platform being tested.
+        let root = PathBuf::from("root").join("p");
         let index = GlobalIndex::from_paths([
-            PathBuf::from(r"C:\p\main.py"),
-            PathBuf::from(r"C:\p\main_helper.py"),
-            PathBuf::from(r"C:\p\domain.py"),
+            root.join("main.py"),
+            root.join("main_helper.py"),
+            root.join("domain.py"),
         ]);
         let hits = index.search_files("main", 10);
         assert_eq!(index.files()[hits[0]].name(), "main.py");
@@ -541,9 +543,10 @@ mod tests {
 
     #[test]
     fn path_fragments_find_files_in_a_folder() {
+        let projects = PathBuf::from("root").join("projects");
         let index = GlobalIndex::from_paths([
-            PathBuf::from(r"C:\projects\learning_code\main.py"),
-            PathBuf::from(r"C:\projects\other\main.py"),
+            projects.join("learning_code").join("main.py"),
+            projects.join("other").join("main.py"),
         ]);
         let hits = index.search_files("learning_code", 10);
         assert_eq!(hits.len(), 1);
@@ -552,19 +555,20 @@ mod tests {
             .to_string_lossy()
             .contains("learning_code"));
 
-        // Windows users may type either separator.
+        // Either separator in the query finds the same folder.
         let hits = index.search_files("projects/learning_code", 10);
         assert_eq!(hits.len(), 1);
-        let hits = index.search_files("projects\\learning_code", 10);
+        let hits = index.search_files(r"projects\learning_code", 10);
         assert_eq!(hits.len(), 1);
     }
 
     #[test]
     fn dirs_are_unique_and_searchable() {
+        let a = PathBuf::from("root").join("a");
         let index = GlobalIndex::from_paths([
-            PathBuf::from(r"C:\a\proj\one.txt"),
-            PathBuf::from(r"C:\a\proj\two.md"),
-            PathBuf::from(r"C:\a\other\three.py"),
+            a.join("proj").join("one.txt"),
+            a.join("proj").join("two.md"),
+            a.join("other").join("three.py"),
         ]);
         assert_eq!(index.dirs().len(), 2);
         let hits = index.search_dirs("proj", 10);
@@ -613,10 +617,13 @@ mod tests {
     #[test]
     fn cache_roundtrip_includes_dirs_and_version() {
         let index = GlobalIndex::from_paths([
-            PathBuf::from(r"C:\a\one.txt"),
-            PathBuf::from(r"C:\b\two.md"),
+            PathBuf::from("root").join("a").join("one.txt"),
+            PathBuf::from("root").join("b").join("two.md"),
         ]);
-        let dirs = vec![PathBuf::from(r"C:\a\project\empty")];
+        let dirs = vec![PathBuf::from("root")
+            .join("a")
+            .join("project")
+            .join("empty")];
         let bytes = cache_bytes(index.files(), &dirs);
         let parsed = parse_cache(&bytes);
         assert_eq!(parsed.version, CACHE_VERSION);
